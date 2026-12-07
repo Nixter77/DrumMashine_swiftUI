@@ -76,15 +76,15 @@ final class KitStore {
                 kits = value
             case .recovered(let value, let note):
                 kits = value
-                Self.logger.error("\(note, privacy: .public)")
+                Self.logger.error("\(note)")
             }
         } catch let error as PersistenceError where error.isNewerVersion {
             writesBlocked = true
             kits = []
-            Self.logger.error("\(error.localizedDescription, privacy: .public)")
+            Self.logger.error("\(error.localizedDescription)")
         } catch {
             kits = []
-            Self.logger.error("Could not read kits: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not read kits: \(error.localizedDescription)")
         }
     }
 
@@ -95,7 +95,7 @@ final class KitStore {
             try store.write(kits, name: Self.fileName, version: Self.version)
         } catch {
             savePending = true
-            Self.logger.error("Could not save kits: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not save kits: \(error.localizedDescription)")
             scheduleRetry()
         }
     }

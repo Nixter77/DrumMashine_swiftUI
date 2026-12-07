@@ -1,12 +1,16 @@
 import SwiftUI
 // MARK: - Master Control View (master volume + limiter + output meter)
 struct MasterControlView: View {
+    var showsLayoutForSnapshot: Bool = false
     private let meters = MeterModel.shared
+    private let theme = ThemeStore.shared
 
-    private var masterVolume: Binding<Double> {
-        Binding(
-            get: { Double(AudioEngineManager.shared.masterVolume) },
-            set: { AudioEngineManager.shared.masterVolume = Float($0) }
+    /// Maps knob 0...1 across the full usable 0...MasterLimiter.ceilingGain range (no top dead-zone).
+    private var masterVolumeNormalized: Binding<Double> {
+        let ceiling = Double(MasterLimiter.ceilingGain)
+        return Binding(
+            get: { min(1, max(0, Double(AudioEngineManager.shared.masterVolume) / ceiling)) },
+            set: { AudioEngineManager.shared.masterVolume = Float(min(1, max(0, $0)) * ceiling) }
         )
     }
 
@@ -19,12 +23,13 @@ struct MasterControlView: View {
             // Master Volume Knob
             VStack(spacing: 4) {
                 KnobView(
-                    value: masterVolume,
+                    value: masterVolumeNormalized,
                     range: 0...1,
                     title: "MASTER",
                     color: AppTheme.accentSuccess,
                     size: 52,
-                    valueFormatter: { "\(Int($0 * 100))%" }
+                    valueFormatter: { "\(Int(($0 * 100).rounded()))%" },
+                    defaultValue: 0.85 / Double(MasterLimiter.ceilingGain)
                 )
             }
             
@@ -43,35 +48,49 @@ struct MasterControlView: View {
                                 .font(.system(.caption2, design: .monospaced).weight(.bold))
                                 .foregroundColor(limiterEnabled ? AppTheme.accentSuccess : AppTheme.textTertiary)
                         }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Master Limiter")
+                    .accessibilityValue(limiterEnabled ? "on" : "off")
                     
                     Spacer()
                     
                     // Clip indicator
                     Text("CLIP")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(meters.isClipping ? AppTheme.accentMute : AppTheme.textTertiary.opacity(0.5))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(meters.isClipping ? AppTheme.accentMute : AppTheme.textTertiary.opacity(0.6))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 3)
                                 .fill(meters.isClipping ? AppTheme.accentMute.opacity(0.2) : Color.clear)
                         )
+                        .accessibilityLabel("Clip indicator")
+                        .accessibilityValue(meters.isClipping ? "clipping" : "clear")
                 }
                 
                 // Stereo output meters
-                OutputMetersCanvas()
-                    .frame(height: 18)
+                Group {
+                    if showsLayoutForSnapshot {
+                        OutputMetersCanvas()
+                    } else {
+                        LiveOutputMetersView(themeStyle: theme.style)
+                    }
+                }
+                .frame(height: 18)
             }
             .frame(maxWidth: .infinity)
         }
         .padding(12)
         .glassPanel(cornerRadius: AppTheme.cornerRadiusButton)
         .onAppear {
-            meters.start()
+            if !showsLayoutForSnapshot { meters.start() }
         }
-        .onDisappear { meters.stop() }
+        .onDisappear {
+            if !showsLayoutForSnapshot { meters.stop() }
+        }
     }
 }
 

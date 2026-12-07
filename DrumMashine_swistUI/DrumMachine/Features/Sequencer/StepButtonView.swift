@@ -14,21 +14,22 @@ struct StepButtonView: View {
 
     @State private var isDraggingVelocity = false
     @State private var startVelocity: Float = 0
+    @State private var isHovered = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
             if ThemeStore.isLight {
                 // Studio Light: empty cell, or a glossy "jelly" block in the row colour.
                 RoundedRectangle(cornerRadius: AppTheme.cornerRadiusSmall + 2, style: .continuous)
-                    .fill(Color.white.opacity(0.55))
+                    .fill(Color.white.opacity(isHovered ? 0.78 : 0.55))
                     .overlay(
                         RoundedRectangle(cornerRadius: AppTheme.cornerRadiusSmall + 2, style: .continuous)
-                            .stroke(Color.black.opacity(0.06), lineWidth: 1)
+                            .stroke(Color.black.opacity(isHovered ? 0.14 : 0.06), lineWidth: 1)
                     )
                 if step.isActive {
                     CandyFill(color: trackColor, cornerRadius: AppTheme.cornerRadiusSmall + 2, glow: 0)
                         .opacity(0.45 + 0.55 * Double(step.velocity))
-                        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: step.velocity)
+                        .animation(isDraggingVelocity ? nil : .spring(response: 0.25, dampingFraction: 0.75), value: step.velocity)
                 }
             } else {
             // ── Background ──
@@ -36,12 +37,12 @@ struct StepButtonView: View {
                 .fill(
                     step.isActive
                         ? trackColor.opacity(0.15)
-                        : AppTheme.inactiveStep
+                        : (isHovered ? AppTheme.surfaceElevated : AppTheme.inactiveStep)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: AppTheme.cornerRadiusSmall)
                         .stroke(
-                            step.isActive ? trackColor.opacity(0.4) : Color.clear,
+                            step.isActive ? trackColor.opacity(0.45) : (isHovered ? AppTheme.hairline.opacity(0.14) : Color.clear),
                             lineWidth: 1
                         )
                 )
@@ -61,11 +62,11 @@ struct StepButtonView: View {
                         )
                     )
                     .frame(height: buttonHeight * CGFloat(step.velocity))
-                    .animation(.spring(response: 0.3, dampingFraction: 0.7), value: step.velocity)
+                    .animation(isDraggingVelocity ? nil : .spring(response: 0.25, dampingFraction: 0.75), value: step.velocity)
             }
             }
 
-            // ── Velocity Tooltip (shown during drag) ──
+            // ── Velocity Tooltip (shown during drag; flipped down on track 0 so it never clips) ──
             if isDraggingVelocity {
                 Text("\(Int(step.velocity * 127))")
                     .font(.system(.caption2, design: .monospaced).weight(.bold))
@@ -73,8 +74,7 @@ struct StepButtonView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(Capsule().fill(Color.black.opacity(0.85)))
-                    // Fixed offset above the button — no GeometryReader needed
-                    .offset(y: -(buttonHeight / 2 + 16))
+                    .offset(y: trackIndex == 0 ? (buttonHeight / 2 + 16) : -(buttonHeight / 2 + 16))
                     .transition(.scale.combined(with: .opacity))
                     .zIndex(10)
             }
@@ -84,9 +84,9 @@ struct StepButtonView: View {
         .overlay(alignment: .topTrailing) {
             if step.isActive && step.probability < 0.999 {
                 Circle()
-                    .fill(Color.white.opacity(0.92))
-                    .overlay(Circle().stroke(Color.black.opacity(0.25), lineWidth: 0.5))
-                    .frame(width: 4, height: 4)
+                    .fill(ThemeStore.isLight ? AppTheme.Light.textPrimary : Color.white.opacity(0.92))
+                    .overlay(Circle().stroke(ThemeStore.isLight ? Color.white.opacity(0.8) : Color.black.opacity(0.25), lineWidth: 0.5))
+                    .frame(width: 5, height: 5)
                     .padding(3)
                     .allowsHitTesting(false)
             }
@@ -95,9 +95,9 @@ struct StepButtonView: View {
             if step.accent == true {
                 Image(systemName: "bolt.fill")
                     .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(AppTheme.accentWarning)
+                    .foregroundStyle(AppTheme.warningText)
                     .padding(2)
-                    .background(Circle().fill(AppTheme.surface.opacity(0.9)))
+                    .background(Circle().fill(AppTheme.surface.opacity(0.92)))
                     .padding(2)
                     .allowsHitTesting(false)
             }
@@ -117,12 +117,12 @@ struct StepButtonView: View {
         .scaleEffect(step.isActive ? 1.0 : 0.88)
         .animation(.spring(response: 0.2, dampingFraction: 0.7), value: step.isActive)
         .contentShape(Rectangle())
+        .onHover { hovering in isHovered = hovering }
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("seq.step.\(trackIndex).\(column)")
         .accessibilityValue(step.isActive ? "on" : "off")
         .accessibilityLabel("Step \(trackIndex + 1) \(column + 1)")
         .accessibilityAddTraits(.isButton)
-        .anchorPreference(key: StepColumnKey.self, value: .bounds) { [column: [trackIndex: $0]] }
         .onTapGesture {
             withAnimation(.spring(response: 0.2, dampingFraction: 0.6)) {
                 step.isActive.toggle()

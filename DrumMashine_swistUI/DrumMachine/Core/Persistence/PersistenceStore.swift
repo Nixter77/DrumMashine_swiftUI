@@ -19,7 +19,7 @@ final class PersistenceAlerts {
         lastError = error
         fileURL = url
         isDismissed = false
-        logger.error("\(error.localizedDescription, privacy: .public)")
+        logger.error("\(error.localizedDescription)")
     }
 
     func dismiss() {
@@ -102,11 +102,26 @@ struct PersistenceStore {
         }
         let url = fileURL(name)
         guard FileManager.default.fileExists(atPath: url.path) else {
+            do {
+                if let backup = try readBackup(name, as: type, maximumVersion: maximumVersion) {
+                    let note = "Read \(name).json from the backup."
+                    _ = record(.failed(operation: .read, file: name, reason: note))
+                    return .recovered(backup, note: note)
+                }
+            } catch let error as PersistenceError where error.isNewerVersion {
+                throw record(error)
+            } catch {
+                // Corrupt stray backup with no primary file: treat as missing after clearing error.
+            }
             clearError(file: name)
             return .missing
         }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try InputValidation.readBoundedData(
+                from: url,
+                maxBytes: InputValidation.maxJSONStoreBytes,
+                inside: directory
+            )
             let payload: Payload = try decode(data, name: name, maximumVersion: maximumVersion)
             clearError(file: name)
             return .loaded(payload)
@@ -114,7 +129,7 @@ struct PersistenceStore {
             throw record(error)
         } catch {
             let reason = error.localizedDescription
-            try quarantine(url, name: name)
+            quarantine(url, name: name)
             do {
                 if let backup = try readBackup(name, as: type, maximumVersion: maximumVersion) {
                     let note = "Read \(name).json from the backup. \(reason)"
@@ -146,12 +161,21 @@ struct PersistenceStore {
         do {
             data = try Self.encoder.encode(envelope)
             let fileManager = FileManager.default
-            if fileManager.fileExists(atPath: url.path) {
+            if InputValidation.isRegularNonSymlinkFile(at: url, inside: directory) {
                 let backup = url.appendingPathExtension("bak")
+                let tempBackup = directory.appendingPathComponent(".\(name).bak.tmp.\(UUID().uuidString)")
+                defer { try? fileManager.removeItem(at: tempBackup) }
+                let existingData = try InputValidation.readBoundedData(
+                    from: url,
+                    maxBytes: InputValidation.maxJSONStoreBytes,
+                    inside: directory
+                )
+                try existingData.write(to: tempBackup, options: .atomic)
                 if fileManager.fileExists(atPath: backup.path) {
-                    try fileManager.removeItem(at: backup)
+                    _ = try fileManager.replaceItemAt(backup, withItemAt: tempBackup)
+                } else {
+                    try fileManager.moveItem(at: tempBackup, to: backup)
                 }
-                try fileManager.copyItem(at: url, to: backup)
             }
             try data.write(to: url, options: .atomic)
         } catch let error as PersistenceError {
@@ -183,16 +207,26 @@ struct PersistenceStore {
     ) throws -> Payload? {
         let backup = fileURL(name).appendingPathExtension("bak")
         guard FileManager.default.fileExists(atPath: backup.path) else { return nil }
-        let data = try Data(contentsOf: backup)
+        let data = try InputValidation.readBoundedData(
+            from: backup,
+            maxBytes: InputValidation.maxJSONStoreBytes,
+            inside: directory
+        )
         return try decode(data, name: name, maximumVersion: maximumVersion)
     }
 
+    private struct EnvelopeVersionHeader: Decodable {
+        var version: Int?
+    }
+
     private func decode<Payload: Codable>(_ data: Data, name: String, maximumVersion: Int) throws -> Payload {
-        let json = try JSONSerialization.jsonObject(with: data)
-        guard let object = json as? [String: Any] else {
+        let header: EnvelopeVersionHeader
+        do {
+            header = try Self.decoder.decode(EnvelopeVersionHeader.self, from: data)
+        } catch {
             throw PersistenceError.unreadable(file: name, reason: "not an object")
         }
-        guard let version = object["version"] as? Int else {
+        guard let version = header.version else {
             throw PersistenceError.unreadable(file: name, reason: "missing version")
         }
         guard version <= maximumVersion else {
@@ -201,11 +235,12 @@ struct PersistenceStore {
         return try Self.decoder.decode(PersistenceEnvelope<Payload>.self, from: data).payload
     }
 
-    /// Moves an unreadable file aside. The original path is then free for a later save.
-    private func quarantine(_ url: URL, name: String) throws {
+    /// Moves an unreadable file aside. Failures are ignored so backup recovery still runs.
+    private func quarantine(_ url: URL, name: String) {
         let stamp = Self.stamp.string(from: Date())
-        let destination = directory.appendingPathComponent("\(name).corrupt-\(stamp).json")
-        try FileManager.default.moveItem(at: url, to: destination)
+        let suffix = UUID().uuidString.prefix(6)
+        let destination = directory.appendingPathComponent("\(name).corrupt-\(stamp)-\(suffix).json")
+        try? FileManager.default.moveItem(at: url, to: destination)
     }
 
     private static let encoder: JSONEncoder = {

@@ -103,6 +103,7 @@ class SequencerEngine {
             // Clamp currentStep
             if currentStep >= count { currentStep = 0 }
             publishSnapshot()
+            notifyPlayheadObservers()
         }
     }
     
@@ -202,6 +203,45 @@ class SequencerEngine {
     
     private let scheduler: SequencerScheduler
     @ObservationIgnored private(set) var playheadTask: Task<Void, Never>?
+    /// Non-SwiftUI listeners (e.g. CALayer playhead & beat dots) so playback ticks do not trigger SwiftUI layout.
+    @ObservationIgnored private var playheadObservers: [UUID: (Int, Bool) -> Void] = [:]
+    /// Visual pad-flash observers triggered by keyboard 1–8 and MIDI hits.
+    @ObservationIgnored private var padHitObservers: [UUID: (Int, Float) -> Void] = [:]
+
+    func addPlayheadObserver(_ observer: @escaping (Int, Bool) -> Void) -> UUID {
+        let id = UUID()
+        playheadObservers[id] = observer
+        observer(currentStep, isPlaying)
+        return id
+    }
+
+    func removePlayheadObserver(_ id: UUID) {
+        playheadObservers.removeValue(forKey: id)
+    }
+
+    private func notifyPlayheadObservers() {
+        let step = currentStep
+        let playing = isPlaying
+        for observer in playheadObservers.values {
+            observer(step, playing)
+        }
+    }
+
+    func addPadHitObserver(_ observer: @escaping (Int, Float) -> Void) -> UUID {
+        let id = UUID()
+        padHitObservers[id] = observer
+        return id
+    }
+
+    func removePadHitObserver(_ id: UUID) {
+        padHitObservers.removeValue(forKey: id)
+    }
+
+    func notifyPadVisualHit(trackIndex: Int, velocity: Float) {
+        for observer in padHitObservers.values {
+            observer(trackIndex, velocity)
+        }
+    }
     /// Pattern apply assigns several fields. Publish the scheduler snapshot once, at the end.
     @ObservationIgnored private var suppressSnapshot = false
     /// Launch publishes one snapshot. That publish must not write session.json.
@@ -324,6 +364,7 @@ class SequencerEngine {
         publishSnapshot()
         let audio = AudioEngineManager.shared
         scheduler.begin(at: audio.renderedFrames, ioBufferFrames: audio.renderQuantum, timer: true)
+        notifyPlayheadObservers()
         startPlayhead()
     }
     
@@ -335,6 +376,7 @@ class SequencerEngine {
         scheduler.stop()
         playheadTask?.cancel()
         playheadTask = nil
+        notifyPlayheadObservers()
     }
 
     /// Scheduler snapshots published so far. Test hook for batching (#9).
@@ -427,6 +469,7 @@ class SequencerEngine {
         if step != currentStep {
             if step < currentStep { loopWrapped() }
             currentStep = step
+            notifyPlayheadObservers()
         }
     }
     
@@ -434,7 +477,13 @@ class SequencerEngine {
     
     /// `atStep` overrides the clock. Pads pass nil, so the hit lands on the step the listener hears.
     @MainActor
-    func recordPadHit(trackIndex: Int, velocity: Float, atStep: Int? = nil, accent: Bool = false) {
+    func recordPadHit(
+        trackIndex: Int,
+        velocity: Float,
+        atStep: Int? = nil,
+        accent: Bool = false,
+        articulation: Int? = nil
+    ) {
         guard recordMode != .off, isPlaying else { return }
         guard trackIndex >= 0 && trackIndex < tracks.count else { return }
 
@@ -448,6 +497,9 @@ class SequencerEngine {
             track.steps[step].isActive = true
             track.steps[step].velocity = velocity
             track.steps[step].accent = accent ? true : nil
+            if let articulation {
+                track.steps[step].articulation = articulation == 0 ? nil : articulation
+            }
         case .replace:
             for i in 0..<track.steps.count {
                 track.steps[i].isActive = false
@@ -455,6 +507,9 @@ class SequencerEngine {
             track.steps[step].isActive = true
             track.steps[step].velocity = velocity
             track.steps[step].accent = accent ? true : nil
+            if let articulation {
+                track.steps[step].articulation = articulation == 0 ? nil : articulation
+            }
         case .off:
             return
         }
@@ -473,8 +528,15 @@ class SequencerEngine {
         suppressSnapshot = true
         suppressSessionSave = true
         if !session.tracks.isEmpty {
-            let count = session.stepCount.rawValue
-            var loaded = session.tracks
+            let count = max(session.stepCount.rawValue, StepCount.thirtyTwo.rawValue)
+            var loaded = Array(session.tracks.prefix(InputValidation.maxTracks))
+            let library = SoundLibraryManager.shared
+            while loaded.count < InputValidation.maxTracks {
+                loaded.append(SequencerTrack(
+                    soundPreset: library.defaultPreset(forTrackIndex: loaded.count),
+                    stepsCount: count
+                ))
+            }
             for index in loaded.indices {
                 while loaded[index].steps.count < count {
                     loaded[index].steps.append(SequencerStep())
@@ -587,6 +649,7 @@ class SequencerEngine {
             velocity: velocity,
             chokeGroup: tracks[trackIndex].soundPreset.chokeGroup
         )
+        notifyPadVisualHit(trackIndex: trackIndex, velocity: velocity)
         recordPadHit(trackIndex: trackIndex, velocity: velocity, accent: accent)
     }
 
@@ -656,7 +719,14 @@ class SequencerEngine {
     func apply(pattern: DrumPattern) {
         let resolved = pattern.resolvedStepCount
         let paddedCount = max(resolved.rawValue, StepCount.thirtyTwo.rawValue)
-        var loaded = pattern.tracks
+        var loaded = Array(pattern.tracks.prefix(InputValidation.maxTracks))
+        let library = SoundLibraryManager.shared
+        while loaded.count < InputValidation.maxTracks {
+            loaded.append(SequencerTrack(
+                soundPreset: library.defaultPreset(forTrackIndex: loaded.count),
+                stepsCount: paddedCount
+            ))
+        }
         for index in loaded.indices {
             while loaded[index].steps.count < paddedCount {
                 loaded[index].steps.append(SequencerStep())

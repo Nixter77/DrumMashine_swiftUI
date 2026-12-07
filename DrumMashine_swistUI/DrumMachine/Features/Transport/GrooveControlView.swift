@@ -8,7 +8,7 @@ struct GrooveControlView: View {
     @State private var showingDetails = false
 
     private var isOn: Bool { sequencer.grooveSettings.grooveID != FactoryGrooves.cleanID }
-    private var tint: Color { Color(hex: "BF5AF2") }
+    private var tint: Color { AppTheme.effectPurple }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -68,10 +68,10 @@ struct GrooveControlView: View {
                 .font(.system(.caption, design: .monospaced).weight(.bold))
                 .foregroundColor(tint)
             HStack(spacing: 18) {
-                knob("STRENGTH", \.amount)
-                knob("TIMING", \.timing)
-                knob("VELOCITY", \.velocity)
-                knob("RANDOM", \.random)
+                knob("STRENGTH", \.amount, defaultValue: 100)
+                knob("TIMING", \.timing, defaultValue: 100)
+                knob("VELOCITY", \.velocity, defaultValue: 100)
+                knob("RANDOM", \.random, defaultValue: 0)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Дорожки с грувом")
@@ -89,7 +89,7 @@ struct GrooveControlView: View {
                         } label: {
                             Text(i < sequencer.tracks.count ? String(sequencer.tracks[i].soundPreset.name.prefix(3)) : "\(i + 1)")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(on ? .white : AppTheme.textTertiary)
+                                .foregroundColor(on ? AppTheme.padForeground(for: i) : AppTheme.textTertiary)
                                 .frame(width: 34, height: 22)
                                 .background(RoundedRectangle(cornerRadius: 5).fill(on ? color : AppTheme.hairline.opacity(0.08)))
                         }
@@ -111,7 +111,7 @@ struct GrooveControlView: View {
         .frame(width: 380)
     }
 
-    private func knob(_ title: String, _ key: WritableKeyPath<GrooveSettings, Double>) -> some View {
+    private func knob(_ title: String, _ key: WritableKeyPath<GrooveSettings, Double>, defaultValue: Double) -> some View {
         KnobView(
             value: Binding(
                 get: { sequencer.grooveSettings[keyPath: key] },
@@ -121,7 +121,8 @@ struct GrooveControlView: View {
             title: title,
             color: tint,
             size: 44,
-            valueFormatter: { "\(Int($0))%" }
+            valueFormatter: { "\(Int($0))%" },
+            defaultValue: defaultValue
         )
     }
 

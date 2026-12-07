@@ -64,23 +64,43 @@ extension SessionState {
     /// Missing keys keep the factory defaults. Tracks stay empty: decoding is not on the main actor.
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        tracks = try container.decodeIfPresent([SequencerTrack].self, forKey: .tracks) ?? []
-        bpm = try container.decodeIfPresent(Double.self, forKey: .bpm) ?? 120
-        swing = try container.decodeIfPresent(Double.self, forKey: .swing) ?? 0
-        humanize = try container.decodeIfPresent(Double.self, forKey: .humanize) ?? 0
+        let rawTracks = try container.decodeIfPresent([SequencerTrack].self, forKey: .tracks) ?? []
+        tracks = Array(rawTracks.prefix(InputValidation.maxTracks))
+        bpm = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .bpm) ?? 120,
+            40, 300, default: 120
+        )
+        swing = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .swing) ?? 0,
+            0, 100, default: 0
+        )
+        humanize = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .humanize) ?? 0,
+            0, 100, default: 0
+        )
         groove = try container.decodeIfPresent(GrooveSettings.self, forKey: .groove) ?? GrooveSettings()
         stepCount = try container.decodeIfPresent(StepCount.self, forKey: .stepCount) ?? .sixteen
-        activePatternIndex = try container.decodeIfPresent(Int.self, forKey: .activePatternIndex) ?? 0
+        let rawSlot = try container.decodeIfPresent(Int.self, forKey: .activePatternIndex) ?? 0
+        activePatternIndex = min(3, max(0, rawSlot))
         effectsChain = try container.decodeIfPresent(EffectsChain.self, forKey: .effectsChain) ?? EffectsChain()
-        masterVolume = try container.decodeIfPresent(Float.self, forKey: .masterVolume) ?? 0.85
+        masterVolume = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .masterVolume) ?? 0.85,
+            0, 1, default: 0.85
+        )
         limiterEnabled = try container.decodeIfPresent(Bool.self, forKey: .limiterEnabled) ?? true
         libraryInspectorOpen = try container.decodeIfPresent(Bool.self, forKey: .libraryInspectorOpen) ?? true
         padVelocityMode = try container.decodeIfPresent(PadVelocityMode.self, forKey: .padVelocityMode) ?? .fixed
         fullLevel = try container.decodeIfPresent(Bool.self, forKey: .fullLevel) ?? false
         velocitySensitivity = try container.decodeIfPresent(VelocitySensitivity.self, forKey: .velocitySensitivity) ?? .medium
-        humanizeVelocity = try container.decodeIfPresent(Double.self, forKey: .humanizeVelocity) ?? 0
+        humanizeVelocity = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .humanizeVelocity) ?? 0,
+            0, 100, default: 0
+        )
         midiMap = try container.decodeIfPresent(MIDIMap.self, forKey: .midiMap) ?? .gm
-        accentAmount = try container.decodeIfPresent(Double.self, forKey: .accentAmount) ?? 0.2
+        accentAmount = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .accentAmount) ?? 0.2,
+            0, 0.4, default: 0.2
+        )
     }
 
     /// Eight library presets. Used when no session file exists, not the `sound_N` stubs.
@@ -126,6 +146,7 @@ final class SessionStore {
     private var draft: SessionState?
     /// A file newer than this app is left untouched, including on quit.
     private var writesBlocked = false
+    var isWritesBlocked: Bool { writesBlocked }
     private var saveTask: Task<Void, Never>?
     private var savePending = false
 
@@ -148,16 +169,16 @@ final class SessionStore {
                 applyActivePatternIndex(state)
             case .recovered(let state, let note):
                 cached = state
-                Self.logger.error("\(note, privacy: .public)")
+                Self.logger.error("\(note)")
                 applyActivePatternIndex(state)
             }
         } catch let error as PersistenceError where error.isNewerVersion {
             writesBlocked = true
             cached = nil
-            Self.logger.error("Could not read saved session: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not read saved session: \(error.localizedDescription)")
         } catch {
             cached = nil
-            Self.logger.error("Could not read saved session: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not read saved session: \(error.localizedDescription)")
         }
         draft = cached ?? SessionState.makeDefault()
         return cached
@@ -171,7 +192,8 @@ final class SessionStore {
 
     /// Installs a whole document and schedules the 0.5 s write. `flush()` writes it immediately.
     func replace(_ state: SessionState) {
-        didLoad = true
+        ensureDraft()
+        guard !writesBlocked else { return }
         draft = state
         cached = state
         scheduleSave()
@@ -274,7 +296,7 @@ final class SessionStore {
             try store.write(draft, name: Self.fileName, version: Self.version)
         } catch {
             savePending = true
-            Self.logger.error("Could not save session: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not save session: \(error.localizedDescription)")
             scheduleRetry()
         }
     }

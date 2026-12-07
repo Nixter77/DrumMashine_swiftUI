@@ -35,6 +35,7 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
     static let bandFloor: Float = 1e-4
 
     private let snapshot = Mutex(MeterFrame.silent)
+    private let outputPeakBits = Atomic<UInt32>(0)
     private let fftSetup: FFTSetup?
     private let log2n: vDSP_Length
 
@@ -77,6 +78,11 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
         }
     }
 
+    /// Peak of the post-FX / post-limiter master output since the last read.
+    func consumeOutputPeak() -> Float {
+        Float(bitPattern: outputPeakBits.exchange(0, ordering: .acquiringAndReleasing))
+    }
+
     /// Copies the latest reading. The destination arrays are allocated by the caller, not the tap.
     func copyFrame() -> MeterFrame {
         var bands = [Float](repeating: 0, count: Self.bandCount)
@@ -113,30 +119,49 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
         guard frameLength > 0 else { return }
 
         let left = channels[0]
-        let rmsL = rms(left, count: frameLength)
-        let peakL = peak(left, count: frameLength)
+        let rawRmsL = rms(left, count: frameLength)
+        let rawPeakL = peak(left, count: frameLength)
+        let rmsL = rawRmsL.isFinite ? rawRmsL : 0
+        let peakL = rawPeakL.isFinite ? rawPeakL : 0
         var rmsR = rmsL
         var peakR = peakL
         var right = left
-        if buffer.format.channelCount > 1 {
+        if !buffer.format.isInterleaved && buffer.format.channelCount > 1 && buffer.audioBufferList.pointee.mNumberBuffers > 1 {
             right = channels[1]
-            rmsR = rms(right, count: frameLength)
-            peakR = peak(right, count: frameLength)
+            let rawRmsR = rms(right, count: frameLength)
+            let rawPeakR = peak(right, count: frameLength)
+            rmsR = rawRmsR.isFinite ? rawRmsR : 0
+            peakR = rawPeakR.isFinite ? rawPeakR : 0
         }
 
         smoothL = smoothL * 0.7 + rmsL * 0.3
         smoothR = smoothR * 0.7 + rmsR * 0.3
-        if smoothL < Self.bandFloor { smoothL = 0 }
-        if smoothR < Self.bandFloor { smoothR = 0 }
+        if !smoothL.isFinite || smoothL < Self.bandFloor { smoothL = 0 }
+        if !smoothR.isFinite || smoothR < Self.bandFloor { smoothR = 0 }
 
+        let primary = louderChannel(left, right, peakL: peakL, peakR: peakR)
         if peakL < 1e-5 && peakR < 1e-5 {
             decayBands()
         } else if frameLength >= Self.fftSize {
-            analyzeSpectrum(left)
+            analyzeSpectrum(primary)
         } else {
             decayBands()
         }
-        pushEnvelope(louderChannel(left, right, peakL: peakL, peakR: peakR), count: frameLength)
+        pushEnvelope(primary, count: frameLength)
+        let blockPeak = max(peakL, peakR)
+        if blockPeak.isFinite && blockPeak > 0 {
+            var expected = outputPeakBits.load(ordering: .relaxed)
+            while blockPeak > Float(bitPattern: expected) {
+                let (exchanged, current) = outputPeakBits.weakCompareExchange(
+                    expected: expected,
+                    desired: blockPeak.bitPattern,
+                    successOrdering: .releasing,
+                    failureOrdering: .relaxed
+                )
+                if exchanged { break }
+                expected = current
+            }
+        }
         publish(peakL: peakL, peakR: peakR)
     }
 
@@ -179,14 +204,16 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
             }
         }
 
-        windowed.withUnsafeBytes { raw in
+        windowed.withUnsafeBufferPointer { windowedPointer in
             real.withUnsafeMutableBufferPointer { realPointer in
                 imag.withUnsafeMutableBufferPointer { imagPointer in
                     guard let realBase = realPointer.baseAddress,
                           let imagBase = imagPointer.baseAddress,
-                          let complexBase = raw.bindMemory(to: DSPComplex.self).baseAddress else { return }
-                    var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
-                    vDSP_ctoz(complexBase, 2, &split, 1, vDSP_Length(Self.fftSize / 2))
+                          let windowedBase = windowedPointer.baseAddress else { return }
+                    windowedBase.withMemoryRebound(to: DSPComplex.self, capacity: Self.fftSize / 2) { complexBase in
+                        var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
+                        vDSP_ctoz(complexBase, 2, &split, 1, vDSP_Length(Self.fftSize / 2))
+                    }
                 }
             }
         }
@@ -211,11 +238,15 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
             let end = min(start + binsPerBand, binCount)
             var maxMagnitude: Float = 0
             for bin in start..<end {
-                maxMagnitude = max(maxMagnitude, magnitudes[bin])
+                let mag = magnitudes[bin]
+                if mag.isFinite, mag > maxMagnitude {
+                    maxMagnitude = mag
+                }
             }
             let decibels = 10 * log10(maxMagnitude + 1e-10)
-            let target = max(0, min(1, (decibels + 80) / 80))
-            let smoothed = max(target, smoothedBands[band] * 0.82)
+            let target = decibels.isFinite ? max(0, min(1, (decibels + 80) / 80)) : 0
+            let prev = smoothedBands[band].isFinite ? smoothedBands[band] : 0
+            let smoothed = max(target, prev * 0.82)
             smoothedBands[band] = smoothed < Self.bandFloor ? 0 : smoothed
         }
     }
@@ -224,7 +255,7 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
         var extreme: Float = 0
         for index in 0..<count {
             let sample = samples[index]
-            if abs(sample) > abs(extreme) {
+            if sample.isFinite, abs(sample) > abs(extreme) {
                 extreme = sample
             }
         }
@@ -240,7 +271,8 @@ nonisolated final class SpectrumAnalyzer: @unchecked Sendable {
     }
 
     private func publish(peakL: Float, peakR: Float) {
-        snapshot.withLock { frame in
+        // Non-blocking on the audio tap thread to prevent priority inversion with MainActor reads.
+        _ = snapshot.withLockIfAvailable { frame in
             for index in smoothedBands.indices {
                 frame.bands[index] = smoothedBands[index]
             }

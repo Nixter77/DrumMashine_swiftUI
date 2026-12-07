@@ -100,15 +100,15 @@ final class EffectSceneStore {
                 scenes = value
             case .recovered(let value, let note):
                 scenes = value
-                Self.logger.error("\(note, privacy: .public)")
+                Self.logger.error("\(note)")
             }
         } catch let error as PersistenceError where error.isNewerVersion {
             writesBlocked = true
             scenes = []
-            Self.logger.error("\(error.localizedDescription, privacy: .public)")
+            Self.logger.error("\(error.localizedDescription)")
         } catch {
             scenes = []
-            Self.logger.error("Could not read effect scenes: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not read effect scenes: \(error.localizedDescription)")
         }
     }
 
@@ -119,7 +119,7 @@ final class EffectSceneStore {
             try store.write(scenes, name: Self.fileName, version: Self.version)
         } catch {
             savePending = true
-            Self.logger.error("Could not save effect scenes: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not save effect scenes: \(error.localizedDescription)")
             scheduleRetry()
         }
     }

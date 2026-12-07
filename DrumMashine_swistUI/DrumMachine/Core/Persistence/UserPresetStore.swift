@@ -21,6 +21,8 @@ final class UserPresetStore {
     private var savePending = false
     private var writesBlocked = false
 
+    var isWritesBlocked: Bool { writesBlocked }
+
     init(directory: URL) {
         store = PersistenceStore(directory: directory)
         load()
@@ -55,6 +57,7 @@ final class UserPresetStore {
     }
 
     func rename(id: UUID, to name: String) {
+        guard !writesBlocked else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let index = presets.firstIndex(where: { $0.id == id }) else { return }
         presets[index].name = trimmed
@@ -62,20 +65,22 @@ final class UserPresetStore {
     }
 
     func delete(id: UUID) {
+        guard !writesBlocked else { return }
         guard let preset = presets.first(where: { $0.id == id }) else { return }
         presets.removeAll { $0.id == id }
         scheduleSave()
         guard case .sample(let fileName, _) = preset.source else { return }
         guard !sampleIsReferenced(fileName) else { return }
-        let url = store.directory
-            .appendingPathComponent("Samples", isDirectory: true)
-            .appendingPathComponent(fileName)
+        let samplesDir = store.directory.appendingPathComponent("Samples", isDirectory: true)
+        guard let url = InputValidation.safeSampleURL(named: fileName, inside: samplesDir),
+              InputValidation.isRegularNonSymlinkFile(at: url, inside: samplesDir) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
     /// A new user preset. The pad that already holds a copy is left alone.
     @discardableResult
     func duplicate(id: UUID) -> SoundPreset? {
+        guard !writesBlocked else { return nil }
         guard let source = presets.first(where: { $0.id == id }) else { return nil }
         var copy = source
         copy.id = UUID()
@@ -132,15 +137,15 @@ final class UserPresetStore {
                 presets = value
             case .recovered(let value, let note):
                 presets = value
-                Self.logger.error("\(note, privacy: .public)")
+                Self.logger.error("\(note)")
             }
         } catch let error as PersistenceError where error.isNewerVersion {
             writesBlocked = true
             presets = []
-            Self.logger.error("\(error.localizedDescription, privacy: .public)")
+            Self.logger.error("\(error.localizedDescription)")
         } catch {
             presets = []
-            Self.logger.error("Could not read user presets: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not read user presets: \(error.localizedDescription)")
         }
     }
 
@@ -151,7 +156,7 @@ final class UserPresetStore {
             try store.write(presets, name: Self.fileName, version: Self.version)
         } catch {
             savePending = true
-            Self.logger.error("Could not save user presets: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not save user presets: \(error.localizedDescription)")
             scheduleRetry()
         }
     }

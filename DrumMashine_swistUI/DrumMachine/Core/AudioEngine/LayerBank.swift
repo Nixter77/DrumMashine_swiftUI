@@ -80,12 +80,16 @@ nonisolated final class LayerBank: @unchecked Sendable {
     }
 
     func buffer(articulation: Int, layer: Int, roundRobin index: Int) -> [Float] {
+        guard articulation >= 0, articulation < articulationCount,
+              layer >= 0, layer < layerCount,
+              index >= 0, index < roundRobin else { return [] }
         let slot = ((articulation * layerCount) + layer) * roundRobin + index
         guard slot >= 0, slot < cellCount else { return [] }
         let cell = cells[slot]
+        let offset = Int(cell.offset)
         let count = Int(cell.count)
-        guard count > 0 else { return [] }
-        return Array(UnsafeBufferPointer(start: storage.advanced(by: Int(cell.offset)), count: count))
+        guard offset >= 0, count > 0, offset + count <= storageCount else { return [] }
+        return Array(UnsafeBufferPointer(start: storage.advanced(by: offset), count: count))
     }
 
     /// Rectangular `[articulation][layer][roundRobin]` buffers. Empty cells become one zero.
@@ -96,9 +100,10 @@ nonisolated final class LayerBank: @unchecked Sendable {
         curve: [Float],
         useCurve: Bool
     ) -> LayerBank {
-        let arts = max(1, articulations.count)
-        let layers = max(1, velocityHi.count)
-        let robins = max(1, articulations.first?.first?.count ?? 1)
+        let maxPackedFloats = 32_000_000
+        let arts = min(InputValidation.maxArticulations, max(1, articulations.count))
+        let layers = min(8, max(1, velocityHi.count))
+        let robins = min(4, max(1, articulations.first?.first?.count ?? 1))
         let cellCount = arts * layers * robins
         var packed: [Float] = []
         packed.reserveCapacity(1024)
@@ -107,15 +112,26 @@ nonisolated final class LayerBank: @unchecked Sendable {
         var cellIndex = 0
         for art in 0..<arts {
             for layer in 0..<layers {
-                let hi = layer < velocityHi.count ? velocityHi[layer] : 1
-                let ref = layer < velocityRef.count ? velocityRef[layer] : hi
+                let rawHi = layer < velocityHi.count ? velocityHi[layer] : 1
+                let hi = InputValidation.clampFinite(rawHi, 0, 1, default: 1)
+                let rawRef = layer < velocityRef.count ? velocityRef[layer] : hi
+                let ref = InputValidation.clampFinite(rawRef, 0, 1, default: hi)
                 let curveIndex = min(127, max(0, Int(ref * 127 + 0.5)))
-                let atRef = curveIndex < curve.count ? curve[curveIndex] : 1
+                let rawAtRef = curveIndex < curve.count ? curve[curveIndex] : 1
+                let atRef = InputValidation.clampFinite(rawAtRef, 0, 1, default: 1)
                 let artBuffers: [[[Float]]] = art < articulations.count ? articulations[art] : []
                 let layerBuffers: [[Float]] = layer < artBuffers.count ? artBuffers[layer] : []
                 for rr in 0..<robins {
                     let source: [Float] = rr < layerBuffers.count ? layerBuffers[rr] : []
-                    let samples = source.isEmpty ? [Float(0)] : source
+                    let remaining = max(0, maxPackedFloats - packed.count)
+                    let samples: [Float]
+                    if source.isEmpty || remaining == 0 {
+                        samples = [Float(0)]
+                    } else if source.count > remaining {
+                        samples = Array(source.prefix(remaining))
+                    } else {
+                        samples = source
+                    }
                     let offset = packed.count
                     packed.append(contentsOf: samples)
                     var cell = LayerCell()
@@ -138,9 +154,10 @@ nonisolated final class LayerBank: @unchecked Sendable {
             _ = dest.initialize(from: packed)
         }
         let curvePtr = UnsafeMutablePointer<Float>.allocate(capacity: 128)
-        curvePtr.initialize(repeating: curve.last ?? 1, count: 128)
+        let curveFallback = InputValidation.clampFinite(curve.last ?? 1, 0, 1, default: 1)
+        curvePtr.initialize(repeating: curveFallback, count: 128)
         for index in 0..<min(128, curve.count) {
-            curvePtr[index] = curve[index]
+            curvePtr[index] = InputValidation.clampFinite(curve[index], 0, 1, default: curveFallback)
         }
         return LayerBank(
             storage: storage,

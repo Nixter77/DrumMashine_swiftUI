@@ -40,7 +40,7 @@ struct EffectRoutingView: View {
                     systemImage: "arrow.down.to.line"
                 )
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundColor(Color(hex: "FF9F0A"))
+                .foregroundColor(AppTheme.effectAmber)
                 .accessibilityIdentifier("routing.sidechain")
             }
             Text("Перетащите блок, чтобы изменить порядок. Точка — вкл/обход.")
@@ -48,7 +48,6 @@ struct EffectRoutingView: View {
                 .foregroundColor(AppTheme.textTertiary)
         }
         .padding(16)
-        .background(AppTheme.background)
     }
 
     private var arrow: some View {
@@ -78,6 +77,8 @@ struct EffectRoutingView: View {
                     Circle()
                         .fill(on ? AppTheme.accent : AppTheme.textTertiary.opacity(0.4))
                         .frame(width: 9, height: 9)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(on ? "Bypass" : "Enable")
@@ -88,13 +89,21 @@ struct EffectRoutingView: View {
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-            HStack(spacing: 2) {
-                Button { onChange { $0.move(slot, by: -1) } } label: { Image(systemName: "chevron.left") }
-                    .disabled(index == 0)
-                    .accessibilityLabel("Move \(slot.title) earlier")
-                Button { onChange { $0.move(slot, by: 1) } } label: { Image(systemName: "chevron.right") }
-                    .disabled(index == order.count - 1)
-                    .accessibilityLabel("Move \(slot.title) later")
+            HStack(spacing: 4) {
+                Button { onChange { $0.move(slot, by: -1) } } label: {
+                    Image(systemName: "chevron.left")
+                        .frame(width: 22, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .disabled(index == 0)
+                .accessibilityLabel("Move \(slot.title) earlier")
+                Button { onChange { $0.move(slot, by: 1) } } label: {
+                    Image(systemName: "chevron.right")
+                        .frame(width: 22, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .disabled(index == order.count - 1)
+                .accessibilityLabel("Move \(slot.title) later")
             }
             .buttonStyle(.plain)
             .font(.system(size: 9, weight: .bold))

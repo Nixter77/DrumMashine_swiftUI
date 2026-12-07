@@ -25,27 +25,53 @@ nonisolated enum SampleImporter {
     static func place(_ url: URL, onTrack track: Int, sequencer: SequencerEngine) {
         guard sequencer.tracks.indices.contains(track) else { return }
         let voice = sequencer.tracks[track].soundPreset.resolvedVoice
-        do {
-            let preset = try importFile(url, voice: voice, into: PatternManager.shared.directory)
-            UserPresetStore.shared.save(preset)
-            UserPresetStore.shared.flush()
-            sequencer.tracks[track].soundPreset = preset
-            sequencer.notePadSoundEdited()
-            AudioEngineManager.shared.loadSound(preset: preset, forTrack: track)
-        } catch {
-            return
+        let directory = PatternManager.shared.directory
+        let accessing = url.startAccessingSecurityScopedResource()
+        Task {
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let preset = try await importFileOffMain(url, voice: voice, into: directory)
+                await MainActor.run {
+                    guard sequencer.tracks.indices.contains(track) else { return }
+                    UserPresetStore.shared.save(preset)
+                    UserPresetStore.shared.flush()
+                    sequencer.tracks[track].soundPreset = preset
+                    sequencer.notePadSoundEdited()
+                    AudioEngineManager.shared.loadSound(preset: preset, forTrack: track)
+                }
+            } catch {
+                return
+            }
         }
     }
 
     @MainActor
     static func storeInLibrary(_ url: URL, voice: SoundPreset.VoiceKind) {
-        do {
-            let preset = try importFile(url, voice: voice, into: PatternManager.shared.directory)
-            UserPresetStore.shared.save(preset)
-            UserPresetStore.shared.flush()
-        } catch {
-            return
+        let directory = PatternManager.shared.directory
+        let accessing = url.startAccessingSecurityScopedResource()
+        Task {
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let preset = try await importFileOffMain(url, voice: voice, into: directory)
+                await MainActor.run {
+                    UserPresetStore.shared.save(preset)
+                    UserPresetStore.shared.flush()
+                }
+            } catch {
+                return
+            }
         }
+    }
+
+    /// Runs file validation and copy off the main actor for UI drag/drop and file pickers.
+    private static func importFileOffMain(
+        _ url: URL,
+        voice: SoundPreset.VoiceKind,
+        into directory: URL
+    ) async throws -> SoundPreset {
+        try await Task.detached(priority: .userInitiated) {
+            try performImport(url, voice: voice, into: directory)
+        }.value
     }
 
     /// Copies the file, then returns a user preset. The caller saves it.
@@ -57,27 +83,62 @@ nonisolated enum SampleImporter {
     ) throws -> SoundPreset {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        return try performImport(url, voice: voice, into: directory)
+    }
+
+    private static func performImport(
+        _ url: URL,
+        voice: SoundPreset.VoiceKind,
+        into directory: URL
+    ) throws -> SoundPreset {
+        guard url.isFileURL else {
+            throw reportAndFail("некорректный путь к файлу", file: url.lastPathComponent, url: url)
+        }
         let ext = url.pathExtension.lowercased()
-        guard ["wav", "aiff", "aif", "caf"].contains(ext) else {
-            throw reject("нужен WAV, AIFF или CAF", file: url.lastPathComponent, url: url)
+        guard InputValidation.allowedSampleExtensions.contains(ext) else {
+            throw reportAndFail("нужен WAV, AIFF или CAF", file: url.lastPathComponent, url: url)
         }
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-        if let size = values?.fileSize, size > maxBytes {
-            throw reject("файл больше 50 МБ", file: url.lastPathComponent, url: url)
+        let values: URLResourceValues
+        do {
+            values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        } catch {
+            throw reportAndFail("не удалось прочитать файл", file: url.lastPathComponent, url: url)
         }
-        let probed = try AVAudioFile(forReading: url)
+        guard values.isSymbolicLink == false, values.isRegularFile == true else {
+            throw reportAndFail("ссылки и каталоги не поддерживаются", file: url.lastPathComponent, url: url)
+        }
+        guard let size = values.fileSize, size > 0, size <= maxBytes else {
+            throw reportAndFail("файл больше 50 МБ или пустой", file: url.lastPathComponent, url: url)
+        }
+        let probed: AVAudioFile
+        do {
+            probed = try AVAudioFile(forReading: url)
+        } catch {
+            throw reportAndFail("некорректный аудиофайл", file: url.lastPathComponent, url: url)
+        }
         let fileRate = probed.processingFormat.sampleRate
-        if fileRate > 0, Double(probed.length) / fileRate > maxDuration {
-            throw reject("файл длиннее 10 с", file: url.lastPathComponent, url: url)
+        let channels = probed.processingFormat.channelCount
+        guard fileRate.isFinite, fileRate >= 8_000, fileRate <= 384_000,
+              channels >= 1, channels <= 8, probed.length > 0 else {
+            throw reportAndFail("неподдерживаемый формат аудио", file: url.lastPathComponent, url: url)
+        }
+        if Double(probed.length) / fileRate > maxDuration {
+            throw reportAndFail("файл длиннее 10 с", file: url.lastPathComponent, url: url)
+        }
+        let rawData: Data
+        do {
+            rawData = try InputValidation.readBoundedData(from: url, maxBytes: maxBytes)
+        } catch {
+            throw reportAndFail("файл больше 50 МБ", file: url.lastPathComponent, url: url)
         }
         let samples = directory.appendingPathComponent("Samples", isDirectory: true)
-        try FileManager.default.createDirectory(at: samples, withIntermediateDirectories: true)
         let storedName = "\(UUID().uuidString).\(ext)"
         let destination = samples.appendingPathComponent(storedName)
         do {
-            try FileManager.default.copyItem(at: url, to: destination)
+            try FileManager.default.createDirectory(at: samples, withIntermediateDirectories: true)
+            try rawData.write(to: destination, options: .atomic)
         } catch {
-            throw reject(error.localizedDescription, file: url.lastPathComponent, url: url)
+            throw reportAndFail(error.localizedDescription, file: url.lastPathComponent, url: url)
         }
         return preset(storedName: storedName, original: url.lastPathComponent, voice: voice)
     }
@@ -85,10 +146,11 @@ nonisolated enum SampleImporter {
     @MainActor
     static func isMissing(_ preset: SoundPreset) -> Bool {
         guard case .sample(let fileName, _) = preset.source else { return false }
-        let url = PatternManager.shared.directory
-            .appendingPathComponent("Samples", isDirectory: true)
-            .appendingPathComponent(fileName)
-        return !FileManager.default.fileExists(atPath: url.path)
+        let samplesRoot = PatternManager.shared.directory.appendingPathComponent("Samples", isDirectory: true)
+        guard let url = InputValidation.safeSampleURL(named: fileName, inside: samplesRoot) else {
+            return true
+        }
+        return !InputValidation.isRegularNonSymlinkFile(at: url, inside: samplesRoot)
     }
 
     /// Mono float buffer at `sampleRate`, before ADSR and normalize. A missing file is silence.
@@ -98,9 +160,16 @@ nonisolated enum SampleImporter {
         sampleRate: Double,
         pitch: Float
     ) -> [Float] {
-        let url = sampleRoot.appendingPathComponent(fileName)
+        guard let url = InputValidation.safeSampleURL(named: fileName, inside: sampleRoot) else {
+            report(fileName, url: sampleRoot, reason: "некорректное имя файла")
+            return [0]
+        }
         guard FileManager.default.fileExists(atPath: url.path) else {
             reportMissing(fileName, url: url)
+            return [0]
+        }
+        guard InputValidation.isRegularNonSymlinkFile(at: url, inside: sampleRoot) else {
+            report(fileName, url: sampleRoot, reason: "небезопасный путь к файлу")
             return [0]
         }
         do {
@@ -144,12 +213,8 @@ nonisolated enum SampleImporter {
         }
     }
 
-    @MainActor
-    private static func reject(_ reason: String, file: String, url: URL) -> Failure {
-        PersistenceAlerts.shared.report(
-            .failed(operation: .read, file: file, reason: reason),
-            url: url
-        )
+    private static func reportAndFail(_ reason: String, file: String, url: URL) -> Failure {
+        report(file, url: url, reason: reason)
         return Failure(reason: reason)
     }
 
@@ -167,34 +232,55 @@ nonisolated enum SampleImporter {
     }
 
     /// AVAudioConverter calls the input block on the thread that is inside `convert`.
-    /// The buffer stays on that call, so the unchecked mark is the synchronous contract.
-    private nonisolated final class ConverterPull: @unchecked Sendable {
-        private let buffer: AVAudioPCMBuffer
-        private var delivered = false
+    /// Reads in bounded chunks so compressed or high-rate files cannot trigger multi-GB PCM allocations.
+    private nonisolated final class StreamingConverterPull: @unchecked Sendable {
+        private let file: AVAudioFile
+        private let chunk: AVAudioPCMBuffer
+        private var remainingFrames: AVAudioFramePosition
 
-        init(_ buffer: AVAudioPCMBuffer) {
-            self.buffer = buffer
+        init(file: AVAudioFile, chunk: AVAudioPCMBuffer, maxFrames: AVAudioFramePosition) {
+            self.file = file
+            self.chunk = chunk
+            self.remainingFrames = maxFrames
         }
 
         func next(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioPCMBuffer? {
-            if delivered {
+            guard remainingFrames > 0 else {
                 status.pointee = .endOfStream
                 return nil
             }
-            delivered = true
+            let want = AVAudioFrameCount(min(AVAudioFramePosition(chunk.frameCapacity), remainingFrames))
+            chunk.frameLength = 0
+            do {
+                try file.read(into: chunk, frameCount: want)
+            } catch {
+                remainingFrames = 0
+                status.pointee = .endOfStream
+                return nil
+            }
+            if chunk.frameLength == 0 {
+                remainingFrames = 0
+                status.pointee = .endOfStream
+                return nil
+            }
+            remainingFrames -= AVAudioFramePosition(chunk.frameLength)
             status.pointee = .haveData
-            return buffer
+            return chunk
         }
     }
 
     /// `converterRate` is the device rate divided by the pitch ratio, so the buffer played
     /// at the device rate is shorter when the pitch goes up.
     private static func renderFile(_ url: URL, sampleRate: Double, pitch: Float) throws -> [Float] {
+        guard sampleRate.isFinite, sampleRate >= 8_000, sampleRate <= 384_000 else { return [0] }
         let file = try AVAudioFile(forReading: url)
         let source = file.processingFormat
-        guard source.sampleRate > 0, file.length > 0 else { return [0] }
-        let ratio = pow(2.0, Double(pitch) / 12.0)
-        let converterRate = sampleRate / max(ratio, 0.0001)
+        guard source.sampleRate.isFinite, source.sampleRate >= 8_000, source.sampleRate <= 384_000,
+              source.channelCount >= 1, source.channelCount <= 8,
+              file.length > 0 else { return [0] }
+        let safePitch = InputValidation.clampFinite(pitch, -48, 48, default: 0)
+        let ratio = pow(2.0, Double(safePitch) / 12.0)
+        let converterRate = min(384_000.0, max(8_000.0, sampleRate / max(ratio, 0.0625)))
         guard let destination = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: converterRate,
@@ -204,19 +290,19 @@ nonisolated enum SampleImporter {
             return [0]
         }
         converter.sampleRateConverterQuality = AVAudioQuality.max.rawValue
-        let capacity = AVAudioFrameCount(file.length)
-        guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: capacity) else { return [0] }
-        try file.read(into: input)
-        // convert(to:from:) refuses a sample-rate change. The block API does it,
-        // and it fills each chunk up to that chunk's capacity.
-        let estimated = Int(Double(input.frameLength) * converterRate / source.sampleRate)
-        let limit = min(estimated + 512, Int(sampleRate * maxDuration) + 512)
-        guard let output = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: 4096) else {
+        let maxInputFrames = min(file.length, AVAudioFramePosition((source.sampleRate * maxDuration).rounded(.up)) + 4096)
+        let chunkFrames = AVAudioFrameCount(min(maxInputFrames, 8192))
+        guard let inputChunk = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: chunkFrames),
+              let output = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: 4096) else {
             return [0]
         }
-        let pull = ConverterPull(input)
+        let maxOutputFrames = Int((sampleRate * maxDuration).rounded(.up)) + 512
+        let rawEstimate = Double(maxInputFrames) * converterRate / source.sampleRate
+        let estimated = rawEstimate.isFinite ? Int(min(Double(maxOutputFrames), max(1, rawEstimate))) : maxOutputFrames
+        let limit = min(estimated + 512, maxOutputFrames)
+        let pull = StreamingConverterPull(file: file, chunk: inputChunk, maxFrames: maxInputFrames)
         var produced: [Float] = []
-        produced.reserveCapacity(max(estimated, 1))
+        produced.reserveCapacity(min(max(estimated, 1), limit))
         var error: NSError?
         while produced.count < limit {
             output.frameLength = output.frameCapacity
@@ -229,7 +315,10 @@ nonisolated enum SampleImporter {
             let wrote = Int(output.frameLength)
             if wrote > 0, let channel = output.floatChannelData?[0] {
                 let take = min(wrote, limit - produced.count)
-                produced.append(contentsOf: UnsafeBufferPointer(start: channel, count: take))
+                for i in 0..<take {
+                    let s = channel[i]
+                    produced.append(s.isFinite ? s : 0)
+                }
             }
             if status == .endOfStream || status == .inputRanDry || wrote == 0 {
                 break

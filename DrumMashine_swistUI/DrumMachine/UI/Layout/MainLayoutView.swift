@@ -107,10 +107,12 @@ struct MainLayoutView: View {
                 input.attach(audioManager.voiceEngineForScheduler())
                 input.onRecord = { hit in
                     Task { @MainActor in
+                        AppSequencer.shared.notifyPadVisualHit(trackIndex: hit.track, velocity: hit.velocity)
                         AppSequencer.shared.recordPadHit(
                             trackIndex: hit.track,
                             velocity: hit.velocity,
-                            accent: false
+                            accent: false,
+                            articulation: hit.articulation
                         )
                     }
                 }
@@ -238,21 +240,33 @@ struct MainLayoutView: View {
     #endif
     
     // MARK: - Ambient Background
+    /// Soft radial gradients instead of full-window blur(100)+drawingGroup (saves ~20 MB GPU texture + re-blurs).
     private var ambientBackground: some View {
         ZStack {
             Circle()
-                .fill(AppTheme.accent.opacity(0.05))
-                .frame(width: 500, height: 500)
-                .blur(radius: 100)
+                .fill(
+                    RadialGradient(
+                        colors: [AppTheme.accent.opacity(0.06), AppTheme.accent.opacity(0)],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 340
+                    )
+                )
+                .frame(width: 680, height: 680)
                 .offset(x: -250, y: -120)
             Circle()
-                .fill(AppTheme.accentSecondary.opacity(0.04))
-                .frame(width: 400, height: 400)
-                .blur(radius: 90)
+                .fill(
+                    RadialGradient(
+                        colors: [AppTheme.accentSecondary.opacity(0.05), AppTheme.accentSecondary.opacity(0)],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 290
+                    )
+                )
+                .frame(width: 580, height: 580)
                 .offset(x: 250, y: 180)
         }
         .ignoresSafeArea()
-        .drawingGroup(opaque: false)
         .allowsHitTesting(false)
     }
     
@@ -292,11 +306,20 @@ struct MainLayoutView: View {
                     .font(.system(.callout, design: .monospaced))
                     .foregroundColor(.white)
                 Spacer()
+                Button("Скрыть") {
+                    audioManager.errorMessage = nil
+                }
+                .buttonStyle(.plain)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundColor(.white.opacity(0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.18)))
             }
-            .padding()
-            .background(AppTheme.accentMute.opacity(0.2))
-            .cornerRadius(10)
-            .padding()
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.accentMute.opacity(0.92)))
+            .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
+            .padding(12)
             Spacer()
         }
     }
@@ -313,17 +336,28 @@ struct MainLayoutView: View {
             Spacer(minLength: 8)
             Button("Показать в Finder") { showPersistenceFile() }
                 .buttonStyle(.plain)
-                .foregroundColor(AppTheme.accent)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.22)))
             Button("Повторить") { retryPersistence() }
                 .buttonStyle(.plain)
-                .foregroundColor(AppTheme.accent)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.22)))
             Button("Скрыть") { PersistenceAlerts.shared.dismiss() }
                 .buttonStyle(.plain)
-                .foregroundColor(AppTheme.textSecondary)
+                .font(.system(.caption, design: .monospaced).weight(.medium))
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
         }
         .padding(12)
-        .background(AppTheme.accentMute.opacity(0.85))
-        .cornerRadius(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.accentMute.opacity(0.92)))
+        .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
     }
@@ -340,6 +374,7 @@ struct MainLayoutView: View {
         UserPresetStore.flush()
         KitStore.flush()
         EffectSceneStore.flush()
+        UserGrooveStore.shared.flush()
     }
     
     // MARK: - Main Content
@@ -354,9 +389,9 @@ struct MainLayoutView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("pads.panel")
-                    AudioVisualizerView()
+                    AudioVisualizerView(showsLayoutForSnapshot: showsLayoutForSnapshot)
                         .frame(height: 120)
-                    MasterControlView()
+                    MasterControlView(showsLayoutForSnapshot: showsLayoutForSnapshot)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(
@@ -367,11 +402,14 @@ struct MainLayoutView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
 
                 VStack(spacing: 10) {
-                    SequencerView(sequencer: sequencerEngine)
+                    SequencerView(sequencer: sequencerEngine, showsLayoutForSnapshot: showsLayoutForSnapshot)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("seq.panel")
-                    EffectsRackView(bpm: sequencerEngine.bpm, showsLayoutForSnapshot: showsLayoutForSnapshot)
+                    EffectsRackView(
+                        readBPM: { sequencerEngine.bpm },
+                        showsLayoutForSnapshot: showsLayoutForSnapshot
+                    )
                         .frame(maxWidth: .infinity)
                         .frame(
                             minHeight: AppLayout.effectsRowMinHeight,
@@ -469,7 +507,7 @@ private final class KeyMonitorView: NSView {
         guard let hostWindow = window else { return false }
         let flags = event.modifierFlags
         let decision = KeyboardRouter.decide(
-            characters: event.charactersIgnoringModifiers ?? "",
+            characters: event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers ?? "",
             keyCode: event.keyCode,
             command: flags.contains(.command),
             option: flags.contains(.option),

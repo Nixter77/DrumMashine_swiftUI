@@ -885,8 +885,8 @@ nonisolated enum AcousticSynthesizer {
 
         mutating func process(_ input: Float) -> Float {
             let low = (1 - alpha) * input + alpha * state
-            state = low
-            return lowpass ? low : input - low
+            state = abs(low) < 1e-15 ? 0 : low
+            return lowpass ? state : input - state
         }
     }
 

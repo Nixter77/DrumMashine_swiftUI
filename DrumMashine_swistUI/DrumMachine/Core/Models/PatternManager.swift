@@ -60,9 +60,16 @@ extension DrumPattern {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Pattern"
-        tracks = try container.decodeIfPresent([SequencerTrack].self, forKey: .tracks) ?? []
-        bpm = try container.decodeIfPresent(Double.self, forKey: .bpm) ?? 120
-        swing = try container.decodeIfPresent(Double.self, forKey: .swing) ?? 0
+        let rawTracks = try container.decodeIfPresent([SequencerTrack].self, forKey: .tracks) ?? []
+        tracks = Array(rawTracks.prefix(InputValidation.maxTracks))
+        bpm = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .bpm) ?? 120,
+            40, 300, default: 120
+        )
+        swing = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .swing) ?? 0,
+            0, 100, default: 0
+        )
         stepCount = try container.decodeIfPresent(StepCount.self, forKey: .stepCount)
     }
 }
@@ -144,6 +151,7 @@ class PatternManager {
     private let store: PersistenceStore
     /// A file newer than this app is left untouched, including on quit.
     private var writesBlocked = false
+    var isWritesBlocked: Bool { writesBlocked }
     private var saveTask: Task<Void, Never>?
     private var savePending = false
     /// Retained so the notifications stay registered for the life of the process.
@@ -175,6 +183,7 @@ class PatternManager {
             return manager
         }
         #endif
+        #if DEBUG
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             let suite = "DrumMachineTests-\(UUID().uuidString)"
             guard let defaults = UserDefaults(suiteName: suite) else {
@@ -184,6 +193,7 @@ class PatternManager {
                 .appendingPathComponent(suite, isDirectory: true)
             return PatternManager(defaults: defaults, directory: directory)
         }
+        #endif
         let manager = PatternManager(defaults: .standard, directory: applicationSupportDirectory())
         manager.observeLifecycle()
         return manager
@@ -496,7 +506,7 @@ class PatternManager {
         } catch {
             savePending = true
             let message = "Could not save patterns: \(error.localizedDescription)"
-            logger.error("\(message, privacy: .public)")
+            logger.error("\(message)")
             loadError = message
             scheduleRetry()
         }
@@ -545,7 +555,7 @@ class PatternManager {
             try data.write(to: url, options: .atomic)
         } catch {
             let message = "Could not back up patterns: \(error.localizedDescription)"
-            logger.error("\(message, privacy: .public)")
+            logger.error("\(message)")
             loadError = message
         }
     }
@@ -571,18 +581,18 @@ class PatternManager {
                 loadError = nil
             case .recovered(let saved, let note):
                 applyLoadedLibrary(saved)
-                logger.error("\(note, privacy: .public)")
+                logger.error("\(note)")
                 loadError = note
             }
         } catch let error as PersistenceError where error.isNewerVersion {
             writesBlocked = true
             let message = "Could not read saved patterns: \(error.localizedDescription)"
-            logger.error("\(message, privacy: .public)")
+            logger.error("\(message)")
             loadError = message
             patterns = []
         } catch {
             let message = "Could not read saved patterns: \(error.localizedDescription)"
-            logger.error("\(message, privacy: .public)")
+            logger.error("\(message)")
             loadError = message
             patterns = []
         }
@@ -628,6 +638,7 @@ class PatternManager {
                     UserPresetStore.flush()
                     KitStore.flush()
                     EffectSceneStore.flush()
+                    UserGrooveStore.shared.flush()
                 }
             }
             lifecycleObservers.append(token)

@@ -20,6 +20,11 @@ struct AppTheme {
         static let hairline = Color.white
         static let onAccent = Color.black
         static let shadowColor = Color.black.opacity(0.4)
+        static let effectPurple = Color(hex: "BF5AF2")
+        static let effectAmber = Color(hex: "FF9F0A")
+        static let effectGreen = Color(hex: "30D158")
+        static let effectCyan = Color(hex: "5AC8FA")
+        static let warningText = Color(hex: "FFD60A")
     }
 
     enum Light {
@@ -37,6 +42,11 @@ struct AppTheme {
         static let hairline = Color(hex: "2B2B30")
         static let onAccent = Color.white
         static let shadowColor = Color.black.opacity(0.10)
+        static let effectPurple = Color(hex: "8944AB")
+        static let effectAmber = Color(hex: "C26D00")
+        static let effectGreen = Color(hex: "1E9B3E")
+        static let effectCyan = Color(hex: "0077B6")
+        static let warningText = Color(hex: "9E6F00")
     }
 
     // MARK: - Backgrounds (multi-layered for depth)
@@ -57,6 +67,37 @@ struct AppTheme {
     static var accentSuccess: Color { ThemeStore.isLight ? Light.accentSuccess : Dark.accentSuccess }
     static let accentWarning = Color(hex: "FFD60A")
     static let accentMute = Color(hex: "FF453A")
+    static var effectPurple: Color { ThemeStore.isLight ? Light.effectPurple : Dark.effectPurple }
+    static var effectAmber: Color { ThemeStore.isLight ? Light.effectAmber : Dark.effectAmber }
+    static var effectGreen: Color { ThemeStore.isLight ? Light.effectGreen : Dark.effectGreen }
+    static var effectCyan: Color { ThemeStore.isLight ? Light.effectCyan : Dark.effectCyan }
+    /// Readable yellow/gold text token across both Dark and Studio Light surfaces.
+    static var warningText: Color { ThemeStore.isLight ? Light.warningText : Dark.warningText }
+    /// Always dark text over bright yellow (`accentWarning`) pills like active Solo.
+    static let onWarning = Color.black.opacity(0.88)
+    static let bpmLightText = Color(hex: "169C3B")
+    static let bpmLightGlow = Color(hex: "36E067")
+    static let knobBrushedSilver: [Color] = [
+        Color(hex: "F4F4F6"), Color(hex: "B9BBC2"), Color(hex: "EDEDF0"),
+        Color(hex: "A9ABB3"), Color(hex: "F4F4F6")
+    ]
+
+    /// High-contrast foreground on top of a filled pad/pill color (Snare yellow needs dark ink in Studio Light).
+    static func padForeground(for index: Int) -> Color {
+        if ThemeStore.isLight && index == 1 {
+            return Light.textPrimary
+        }
+        return .white
+    }
+
+    /// Readable track accent text drawn on surface/panel backgrounds (darkens bright yellow in Studio Light).
+    static func padAccentText(for index: Int) -> Color {
+        if ThemeStore.isLight && index == 1 {
+            return Light.warningText
+        }
+        guard padColors.indices.contains(index) else { return accent }
+        return padColors[index]
+    }
 
     // MARK: - Text Colors
     static var textPrimary: Color { ThemeStore.isLight ? Light.textPrimary : Dark.textPrimary }

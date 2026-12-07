@@ -32,6 +32,7 @@ final class MeterModel {
     /// Stays lit for one second after the pre-limiter peak reaches full scale.
     private(set) var isClipping = false
 
+    @ObservationIgnored private var displayObservers: [UUID: (MeterDisplay) -> Void] = [:]
     private var clients = 0
     private var task: Task<Void, Never>?
     private var clipClearAt = ContinuousClock.now
@@ -51,6 +52,18 @@ final class MeterModel {
     static let levelFloor: Float = 1e-4
 
     private init() {}
+
+    /// Registers a non-SwiftUI observer (e.g. AppKit meter view) so 30 Hz frames bypass NSHostingView layout.
+    func addDisplayObserver(_ observer: @escaping (MeterDisplay) -> Void) -> UUID {
+        let id = UUID()
+        displayObservers[id] = observer
+        observer(display)
+        return id
+    }
+
+    func removeDisplayObserver(_ id: UUID) {
+        displayObservers.removeValue(forKey: id)
+    }
 
     func start() {
         clients += 1
@@ -83,10 +96,13 @@ final class MeterModel {
         if next != display {
             display = next
             unchangedPolls = 0
+            for observer in displayObservers.values {
+                observer(next)
+            }
         } else if unchangedPolls < Self.idleAfterPolls {
             unchangedPolls += 1
         }
-        updateClip(peak: AudioEngineManager.shared.consumePreLimiterPeak())
+        updateClip(peak: AudioEngineManager.shared.consumeClipPeak())
     }
 
     static func decayed(_ rms: Float, from level: Float) -> Float {

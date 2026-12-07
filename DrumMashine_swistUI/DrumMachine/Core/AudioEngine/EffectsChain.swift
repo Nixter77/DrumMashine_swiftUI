@@ -153,11 +153,26 @@ nonisolated struct EffectsChain: Codable, Sendable, Equatable {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             isOn = try c.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
-            threshold = try c.decodeIfPresent(Float.self, forKey: .threshold) ?? -18
-            amount = try c.decodeIfPresent(Float.self, forKey: .amount) ?? 0.4
-            attackMs = try c.decodeIfPresent(Float.self, forKey: .attackMs) ?? 20
-            releaseMs = try c.decodeIfPresent(Float.self, forKey: .releaseMs) ?? 150
-            makeup = try c.decodeIfPresent(Float.self, forKey: .makeup) ?? 3
+            threshold = InputValidation.clampFinite(
+                try c.decodeIfPresent(Float.self, forKey: .threshold) ?? -18,
+                -40, 0, default: -18
+            )
+            amount = InputValidation.clampFinite(
+                try c.decodeIfPresent(Float.self, forKey: .amount) ?? 0.4,
+                0, 2, default: 0.4
+            )
+            attackMs = InputValidation.clampFinite(
+                try c.decodeIfPresent(Float.self, forKey: .attackMs) ?? 20,
+                0.1, 200, default: 20
+            )
+            releaseMs = InputValidation.clampFinite(
+                try c.decodeIfPresent(Float.self, forKey: .releaseMs) ?? 150,
+                10, 1000, default: 150
+            )
+            makeup = InputValidation.clampFinite(
+                try c.decodeIfPresent(Float.self, forKey: .makeup) ?? 3,
+                0, 20, default: 3
+            )
         }
     }
 
@@ -187,7 +202,10 @@ extension EffectsChain.ReverbSettings {
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         isOn = try container.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
-        wetDryMix = try container.decodeIfPresent(Float.self, forKey: .wetDryMix) ?? 0.3
+        wetDryMix = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .wetDryMix) ?? 0.3,
+            0, 1, default: 0.3
+        )
         room = try container.decodeIfPresent(EffectsChain.ReverbRoom.self, forKey: .room) ?? .mediumHall
     }
 }
@@ -203,9 +221,18 @@ extension EffectsChain.EQSettings {
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         isOn = try container.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
-        low = try container.decodeIfPresent(Float.self, forKey: .low) ?? 0
-        mid = try container.decodeIfPresent(Float.self, forKey: .mid) ?? 0
-        high = try container.decodeIfPresent(Float.self, forKey: .high) ?? 0
+        low = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .low) ?? 0,
+            -12, 12, default: 0
+        )
+        mid = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .mid) ?? 0,
+            -12, 12, default: 0
+        )
+        high = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .high) ?? 0,
+            -12, 12, default: 0
+        )
     }
 }
 
@@ -213,11 +240,26 @@ extension EffectsChain.DelaySettings {
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         isOn = try container.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
-        wetDryMix = try container.decodeIfPresent(Float.self, forKey: .wetDryMix) ?? 0.2
-        delayTime = try container.decodeIfPresent(Double.self, forKey: .delayTime) ?? 0.25
-        feedback = try container.decodeIfPresent(Float.self, forKey: .feedback) ?? 40.0
-        lowPassCutoff = try container.decodeIfPresent(Float.self, forKey: .lowPassCutoff) ?? 15000.0
-        syncBeats = try container.decodeIfPresent(Double.self, forKey: .syncBeats)
+        wetDryMix = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .wetDryMix) ?? 0.2,
+            0, 1, default: 0.2
+        )
+        delayTime = InputValidation.clampFinite(
+            try container.decodeIfPresent(Double.self, forKey: .delayTime) ?? 0.25,
+            0.001, 2.0, default: 0.25
+        )
+        feedback = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .feedback) ?? 40.0,
+            0, 100, default: 40.0
+        )
+        lowPassCutoff = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .lowPassCutoff) ?? 15000.0,
+            10, 20000, default: 15000.0
+        )
+        syncBeats = InputValidation.clampOptionalFinite(
+            try container.decodeIfPresent(Double.self, forKey: .syncBeats),
+            0.03125, 4.0
+        )
     }
 }
 
@@ -225,7 +267,13 @@ extension EffectsChain.DistortionSettings {
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         isOn = try container.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
-        wetDryMix = try container.decodeIfPresent(Float.self, forKey: .wetDryMix) ?? 0.3
-        preGain = try container.decodeIfPresent(Float.self, forKey: .preGain) ?? -6.0
+        wetDryMix = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .wetDryMix) ?? 0.3,
+            0, 1, default: 0.3
+        )
+        preGain = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .preGain) ?? -6.0,
+            -40, 40, default: -6.0
+        )
     }
 }

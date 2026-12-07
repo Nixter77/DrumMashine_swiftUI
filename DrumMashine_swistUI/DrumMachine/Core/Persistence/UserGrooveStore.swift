@@ -15,6 +15,7 @@ final class UserGrooveStore {
     private let store: PersistenceStore
     private(set) var grooves: [GrooveTemplate] = []
     private var writesBlocked = false
+    private var savePending = false
 
     init(directory: URL) {
         store = PersistenceStore(directory: directory)
@@ -24,13 +25,13 @@ final class UserGrooveStore {
             case .loaded(let v): grooves = v.map { $0.normalized() }
             case .recovered(let v, let note):
                 grooves = v.map { $0.normalized() }
-                Self.logger.error("\(note, privacy: .public)")
+                Self.logger.error("\(note)")
             }
         } catch let error as PersistenceError where error.isNewerVersion {
             writesBlocked = true
-            Self.logger.error("\(error.localizedDescription, privacy: .public)")
+            Self.logger.error("\(error.localizedDescription)")
         } catch {
-            Self.logger.error("Could not read user grooves: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Could not read user grooves: \(error.localizedDescription)")
         }
     }
 
@@ -47,19 +48,30 @@ final class UserGrooveStore {
     func add(_ groove: GrooveTemplate) -> GrooveTemplate {
         var g = groove.normalized()
         g.name = uniqueName(g.name)
+        guard !writesBlocked else { return g }
         grooves.append(g)
         write()
         return g
     }
 
     func delete(id: String) {
+        guard !writesBlocked else { return }
         grooves.removeAll { $0.id == id }
+        write()
+    }
+
+    func flush() {
+        guard savePending, !writesBlocked else { return }
         write()
     }
 
     private func write() {
         guard !writesBlocked else { return }
+        savePending = false
         do { try store.write(grooves, name: Self.fileName, version: Self.version) }
-        catch { Self.logger.error("Could not save user grooves: \(error.localizedDescription, privacy: .public)") }
+        catch {
+            savePending = true
+            Self.logger.error("Could not save user grooves: \(error.localizedDescription)")
+        }
     }
 }

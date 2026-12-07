@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - Effects Rack (Reverb + Delay + Distortion + 3-Band EQ)
 struct EffectsRackView: View {
-    let bpm: Double
+    let readBPM: () -> Double
     /// ImageRenderer cannot flatten a horizontal ScrollView, so snapshots lay the modules out in a row.
     var showsLayoutForSnapshot: Bool = false
     @Bindable private var audioManager = AudioEngineManager.shared
@@ -13,6 +13,18 @@ struct EffectsRackView: View {
     @State private var renameTarget: EffectScene?
     @State private var renameDraft = ""
     @State private var routingPresented = false
+
+    init(readBPM: @escaping () -> Double, showsLayoutForSnapshot: Bool = false) {
+        self.readBPM = readBPM
+        self.showsLayoutForSnapshot = showsLayoutForSnapshot
+    }
+
+    init(bpm: Double, showsLayoutForSnapshot: Bool = false) {
+        self.readBPM = { bpm }
+        self.showsLayoutForSnapshot = showsLayoutForSnapshot
+    }
+
+    private var bpm: Double { readBPM() }
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -157,7 +169,7 @@ struct EffectsRackView: View {
         EffectModuleView(
             title: "REVERB",
             icon: "waveform",
-            color: Color(hex: "BF5AF2"),
+            color: AppTheme.effectPurple,
             isOn: $audioManager.effectsChain.reverb.isOn,
             powerIdentifier: "effect.reverb.power",
             showsLayoutForSnapshot: showsLayoutForSnapshot,
@@ -180,12 +192,13 @@ struct EffectsRackView: View {
                     }
                 ),
                 title: "MIX",
-                color: Color(hex: "BF5AF2"),
-                size: 40
+                color: AppTheme.effectPurple,
+                size: 40,
+                defaultValue: 0.3
             )
             VStack(spacing: 6) {
                 Text("ROOM")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(AppTheme.textTertiary)
                 Picker("ROOM", selection: Binding(
                     get: { audioManager.effectsChain.reverb.room },
@@ -234,7 +247,8 @@ struct EffectsRackView: View {
                 ),
                 title: "MIX",
                 color: AppTheme.accentSecondary,
-                size: 40
+                size: 40,
+                defaultValue: 0.2
             )
             KnobView(
                 value: Binding(
@@ -254,7 +268,8 @@ struct EffectsRackView: View {
                         return EffectPresets.delayFractionLabel(beats: beats)
                     }
                     return String(format: "%.2fs", seconds)
-                }
+                },
+                defaultValue: 0.25
             )
             KnobView(
                 value: Binding(
@@ -267,7 +282,30 @@ struct EffectsRackView: View {
                 ),
                 title: "FDBK",
                 color: AppTheme.accentSecondary,
-                size: 40
+                size: 40,
+                defaultValue: 0.4
+            )
+            KnobView(
+                value: Binding(
+                    get: {
+                        let hz = Double(min(20_000, max(500, audioManager.effectsChain.delay.lowPassCutoff)))
+                        return log10(hz / 500.0) / log10(40.0)
+                    },
+                    set: { newValue in
+                        let hz = 500.0 * pow(40.0, min(1, max(0, newValue)))
+                        audioManager.effectsChain.delay.lowPassCutoff = Float(hz)
+                        edits.labels.clear(.delay)
+                        audioManager.updateEffects()
+                    }
+                ),
+                title: "TONE",
+                color: AppTheme.accentSecondary,
+                size: 40,
+                valueFormatter: { norm in
+                    let hz = 500.0 * pow(40.0, min(1, max(0, norm)))
+                    return hz >= 1000 ? String(format: "%.1fkHz", hz / 1000) : String(format: "%.0fHz", hz)
+                },
+                defaultValue: log10(15_000.0 / 500.0) / log10(40.0)
             )
         }
     }
@@ -298,9 +336,10 @@ struct EffectsRackView: View {
                         audioManager.updateEffects()
                     }
                 ),
-                title: "DRIVE",
+                title: "MIX",
                 color: AppTheme.accent,
-                size: 40
+                size: 40,
+                defaultValue: 0.3
             )
             KnobView(
                 value: Binding(
@@ -311,16 +350,17 @@ struct EffectsRackView: View {
                         audioManager.updateEffects()
                     }
                 ),
-                title: "GAIN",
+                title: "DRIVE",
                 color: AppTheme.accent,
                 size: 40,
-                valueFormatter: { String(format: "%.0fdB", $0 * 40.0 - 20.0) }
+                valueFormatter: { String(format: "%+.0fdB", $0 * 40.0 - 20.0) },
+                defaultValue: (-6.0 + 20.0) / 40.0
             )
         }
     }
 
     private var compressorModule: some View {
-        let tint = Color(hex: "30D158")
+        let tint = AppTheme.effectGreen
         return EffectModuleView(
             title: "COMP",
             icon: "rectangle.compress.vertical",
@@ -337,18 +377,23 @@ struct EffectsRackView: View {
                 edits.chooseCompressor(preset)
             }
         ) {
-            compKnob("THRESH", tint, get: { Double(($0.threshold + 40) / 40) },
+            compKnob("THRESH", tint, defaultValue: (-18.0 + 40.0) / 40.0,
+                     get: { Double(($0.threshold + 40) / 40) },
                      set: { $0.threshold = Float($1 * 40 - 40) },
                      format: { String(format: "%.0fdB", $0 * 40 - 40) })
-            compKnob("AMOUNT", tint, get: { Double($0.amount) }, set: { $0.amount = Float($1) },
+            compKnob("AMOUNT", tint, defaultValue: 0.4,
+                     get: { Double($0.amount) }, set: { $0.amount = Float($1) },
                      format: { "\(Int($0 * 100))%" })
-            compKnob("ATTACK", tint, get: { Double(log10(max(0.1, $0.attackMs) / 0.1) / log10(2000)) },
+            compKnob("ATTACK", tint, defaultValue: log10(20.0 / 0.1) / log10(2000.0),
+                     get: { Double(log10(max(0.1, $0.attackMs) / 0.1) / log10(2000)) },
                      set: { $0.attackMs = Float(0.1 * pow(2000, $1)) },
                      format: { String(format: "%.1fms", 0.1 * pow(2000, $0)) })
-            compKnob("RELEASE", tint, get: { Double(log10(max(10, $0.releaseMs) / 10) / 2) },
+            compKnob("RELEASE", tint, defaultValue: log10(150.0 / 10.0) / 2.0,
+                     get: { Double(log10(max(10, $0.releaseMs) / 10) / 2) },
                      set: { $0.releaseMs = Float(10 * pow(100, $1)) },
                      format: { String(format: "%.0fms", 10 * pow(100, $0)) })
-            compKnob("GAIN", tint, get: { Double($0.makeup / 20) }, set: { $0.makeup = Float($1 * 20) },
+            compKnob("GAIN", tint, defaultValue: 0.0,
+                     get: { Double($0.makeup / 20) }, set: { $0.makeup = Float($1 * 20) },
                      format: { String(format: "+%.1fdB", $0 * 20) })
         }
     }
@@ -357,7 +402,7 @@ struct EffectsRackView: View {
 
     /// Pre-FX ducking in the voice mixer. Knobs edit live; source, ducked tracks and presets go through undo.
     private var sidechainModule: some View {
-        let tint = Color(hex: "FF9F0A")
+        let tint = AppTheme.effectAmber
         let sc = audioManager.effectsChain.sidechain
         return EffectModuleView(
             title: "SIDECHAIN",
@@ -384,7 +429,7 @@ struct EffectsRackView: View {
                     }
                 } label: {
                     Text("SRC " + Self.trackShortNames[sc.sourceTrack] + " ▾")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(tint)
                 }
                 .menuStyle(.borderlessButton)
@@ -407,7 +452,7 @@ struct EffectsRackView: View {
                     ))
                 } label: {
                     Text("DUCK \(sc.duckMask.nonzeroBitCount) ▾")
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(AppTheme.textSecondary)
                 }
                 .menuStyle(.borderlessButton)
@@ -421,7 +466,8 @@ struct EffectsRackView: View {
                     set: { audioManager.effectsChain.sidechain.amount = Float(min(1, max(0, $0))); audioManager.updateEffects() }
                 ),
                 title: "DEPTH", color: tint, size: 40,
-                valueFormatter: { "\(Int($0 * 100))%" }
+                valueFormatter: { "\(Int($0 * 100))%" },
+                defaultValue: 0.5
             )
             KnobView(
                 value: Binding(
@@ -429,7 +475,8 @@ struct EffectsRackView: View {
                     set: { audioManager.effectsChain.sidechain.releaseMs = Float(50 + min(1, max(0, $0)) * 550); audioManager.updateEffects() }
                 ),
                 title: "RELEASE", color: tint, size: 40,
-                valueFormatter: { String(format: "%.0fms", 50 + $0 * 550) }
+                valueFormatter: { String(format: "%.0fms", 50 + $0 * 550) },
+                defaultValue: (150.0 - 50.0) / 550.0
             )
         }
     }
@@ -442,6 +489,7 @@ struct EffectsRackView: View {
 
     private func compKnob(
         _ title: String, _ color: Color,
+        defaultValue: Double,
         get: @escaping (EffectsChain.CompressorSettings) -> Double,
         set: @escaping (inout EffectsChain.CompressorSettings, Double) -> Void,
         format: @escaping (Double) -> String
@@ -458,7 +506,8 @@ struct EffectsRackView: View {
             title: title,
             color: color,
             size: 40,
-            valueFormatter: format
+            valueFormatter: format,
+            defaultValue: defaultValue
         )
     }
 
@@ -538,7 +587,7 @@ struct EQModuleView: View {
         EffectModuleView(
             title: "3-BAND EQ",
             icon: "slider.horizontal.3",
-            color: Color(hex: "30D158"),
+            color: AppTheme.effectGreen,
             isOn: Binding(
                 get: { audioManager.effectsChain.eq.isOn },
                 set: { audioManager.effectsChain.eq.isOn = $0 }
@@ -562,23 +611,26 @@ struct EQModuleView: View {
             KnobView(
                 value: gainBinding(\.low),
                 title: "LOW",
-                color: Color(hex: "FF6B35"),
+                color: AppTheme.accent,
                 size: 40,
-                valueFormatter: { String(format: "%+.0fdB", ($0 - 0.5) * 24) }
+                valueFormatter: { String(format: "%+.0fdB", ($0 - 0.5) * 24) },
+                defaultValue: 0.5
             )
             KnobView(
                 value: gainBinding(\.mid),
                 title: "MID",
-                color: Color(hex: "30D158"),
+                color: AppTheme.effectGreen,
                 size: 40,
-                valueFormatter: { String(format: "%+.0fdB", ($0 - 0.5) * 24) }
+                valueFormatter: { String(format: "%+.0fdB", ($0 - 0.5) * 24) },
+                defaultValue: 0.5
             )
             KnobView(
                 value: gainBinding(\.high),
                 title: "HIGH",
-                color: Color(hex: "5AC8FA"),
+                color: AppTheme.effectCyan,
                 size: 40,
-                valueFormatter: { String(format: "%+.0fdB", ($0 - 0.5) * 24) }
+                valueFormatter: { String(format: "%+.0fdB", ($0 - 0.5) * 24) },
+                defaultValue: 0.5
             )
         }
     }
@@ -653,7 +705,7 @@ struct EffectModuleView<Content: View>: View {
 
                 if let presetName {
                     Text(presetName)
-                        .font(.system(size: 8, weight: .medium, design: .monospaced))
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
                         .foregroundColor(isOn ? color : AppTheme.textTertiary)
                         .lineLimit(1)
                     Color.clear
@@ -676,14 +728,19 @@ struct EffectModuleView<Content: View>: View {
                     }
                 }) {
                     Circle()
-                        .fill(isOn ? color : Color.gray.opacity(0.25))
+                        .fill(isOn ? color : Color.gray.opacity(0.28))
                         .frame(width: 10, height: 10)
                         .overlay(
                             Circle()
-                                .stroke(isOn ? color.opacity(0.5) : Color.gray.opacity(0.2), lineWidth: 1)
+                                .stroke(isOn ? color.opacity(0.55) : Color.gray.opacity(0.25), lineWidth: 1)
                         )
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(isOn ? "Bypass \(title)" : "Enable \(title)")
+                .accessibilityLabel("Toggle \(title)")
+                .accessibilityValue(isOn ? "on" : "off")
             }
             .padding(.bottom, 2)
             .overlay(
@@ -701,20 +758,20 @@ struct EffectModuleView<Content: View>: View {
         }
         .padding(6)
         .frame(minWidth: 130)
-        .glassPanel(cornerRadius: AppTheme.cornerRadiusButton)
         .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.cornerRadiusButton)
+            Rectangle()
                 .frame(height: 2)
-                .foregroundColor(isOn ? color.opacity(0.6) : Color.clear),
+                .foregroundColor(isOn ? color.opacity(0.65) : Color.clear),
             alignment: .top
         )
+        .glassPanel(cornerRadius: AppTheme.cornerRadiusButton)
     }
 
     @ViewBuilder
     private var presetControl: some View {
         if showsLayoutForSnapshot {
             Text("PRESET ▾")
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .foregroundColor(AppTheme.textTertiary)
                 .fixedSize()
         } else {
@@ -727,7 +784,7 @@ struct EffectModuleView<Content: View>: View {
                 }
             } label: {
                 Text("PRESET ▾")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
             }
             .fixedSize()
             .accessibilityIdentifier(presetIdentifier)

@@ -7,7 +7,7 @@ struct FillControlView: View {
     @State private var pressStart: Date?
     @State private var holdTask: Task<Void, Never>?
 
-    private var tint: Color { Color(hex: "FF9F0A") }
+    private var tint: Color { AppTheme.effectAmber }
     private var lit: Bool { sequencer.isFillActive }
 
     var body: some View {
@@ -34,12 +34,16 @@ struct FillControlView: View {
                                 sequencer.fillHeld = true
                             }
                         }
-                        .onEnded { _ in
+                        .onEnded { value in
                             holdTask?.cancel()
+                            holdTask = nil
                             if sequencer.fillHeld {
                                 sequencer.fillHeld = false
                             } else {
-                                sequencer.fillOnce.toggle()
+                                let inside = CGRect(x: -6, y: -6, width: 58, height: 42).contains(value.location)
+                                if inside {
+                                    sequencer.fillOnce.toggle()
+                                }
                             }
                             pressStart = nil
                         }
@@ -62,8 +66,10 @@ struct FillControlView: View {
                 .pickerStyle(.inline)
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundColor(sequencer.autoFillEvery > 0 ? tint : AppTheme.textTertiary)
+                    .frame(width: 22, height: 30)
+                    .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -71,5 +77,13 @@ struct FillControlView: View {
             .help("Стиль сбивки и автосбивка")
         }
         .fixedSize()
+        .onDisappear {
+            holdTask?.cancel()
+            holdTask = nil
+            pressStart = nil
+            if sequencer.fillHeld {
+                sequencer.fillHeld = false
+            }
+        }
     }
 }

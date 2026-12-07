@@ -70,13 +70,23 @@ nonisolated enum VelocityCurve: Equatable, Sendable, Hashable {
 
     /// 128 monotonic gains, index 0 at velocity 0 and index 127 at velocity 1.
     func curveTable() -> [Float] {
+        let resolved = normalized
         var previous = 0.0
         var table = [Float]()
         table.reserveCapacity(128)
-        for index in 0..<128 {
-            let g = max(previous, gain(at: Double(index) / 127))
-            previous = g
-            table.append(Float(g))
+        switch resolved {
+        case .table(let rising):
+            for index in 0..<128 {
+                let g = max(previous, Self.interpolateSorted(rising, velocity: Double(index) / 127))
+                previous = g
+                table.append(Float(g))
+            }
+        default:
+            for index in 0..<128 {
+                let g = max(previous, resolved.gain(at: Double(index) / 127))
+                previous = g
+                table.append(Float(g))
+            }
         }
         return table
     }
@@ -85,18 +95,28 @@ nonisolated enum VelocityCurve: Equatable, Sendable, Hashable {
         switch self {
         case .table(let points):
             return .table(Self.monotonic(points))
-        default:
-            return self
+        case .db(let range, let shape):
+            return .db(
+                range: InputValidation.clampFinite(range, 0, 120, default: 30),
+                shape: InputValidation.clampFinite(shape, 0.05, 10, default: 1)
+            )
+        case .linear:
+            return .linear
         }
     }
 
-    /// Clamp each point to 0…1, then sort so the table rises with velocity.
+    /// Clamp each point to 0…1, cap length, then sort so the table rises with velocity.
     static func monotonic(_ points: [Double]) -> [Double] {
-        points.map { min(1, max(0, $0.isFinite ? $0 : 0)) }.sorted()
+        points.prefix(InputValidation.maxCurvePoints)
+            .map { min(1, max(0, $0.isFinite ? $0 : 0)) }
+            .sorted()
     }
 
     private static func interpolate(_ points: [Double], velocity: Double) -> Double {
-        let rising = monotonic(points)
+        interpolateSorted(monotonic(points), velocity: velocity)
+    }
+
+    private static func interpolateSorted(_ rising: [Double], velocity: Double) -> Double {
         guard rising.count >= 2 else { return velocity }
         let last = Double(rising.count - 1)
         let position = min(last, max(0, velocity * last))
@@ -123,7 +143,10 @@ nonisolated extension VelocityCurve: Codable {
             return
         }
         if let body = try keyed.decodeIfPresent(DBBody.self, forKey: .db) {
-            self = .db(range: body.range, shape: body.shape)
+            self = .db(
+                range: InputValidation.clampFinite(body.range, 0, 120, default: 30),
+                shape: InputValidation.clampFinite(body.shape, 0.05, 10, default: 1)
+            )
             return
         }
         if let points = try keyed.decodeIfPresent([Double].self, forKey: .table) {
@@ -218,10 +241,16 @@ nonisolated struct ArticulationSpec: Codable, Equatable, Sendable, Hashable {
         } else {
             recipe = nil
         }
-        f0 = try container.decodeIfPresent(Double.self, forKey: .f0)
-        decayScale = try container.decodeIfPresent(Double.self, forKey: .decayScale)
-        wires = try container.decodeIfPresent(Double.self, forKey: .wires)
-        layerFiles = try container.decodeIfPresent([[String]].self, forKey: .layerFiles)
+        f0 = InputValidation.clampOptionalFinite(try container.decodeIfPresent(Double.self, forKey: .f0), 20, 12_000)
+        decayScale = InputValidation.clampOptionalFinite(try container.decodeIfPresent(Double.self, forKey: .decayScale), 0.05, 10)
+        wires = InputValidation.clampOptionalFinite(try container.decodeIfPresent(Double.self, forKey: .wires), 0, 2)
+        if let rawFiles = try container.decodeIfPresent([[String]].self, forKey: .layerFiles) {
+            layerFiles = rawFiles.prefix(8).map { layer in
+                layer.prefix(4).compactMap { InputValidation.safeSampleFileName($0) }
+            }
+        } else {
+            layerFiles = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -375,12 +404,12 @@ nonisolated enum KeyboardRouter {
     ) -> KeyDecision {
         guard audioReady, isKeyWindow, !isPanel, !hasSheet, !firstResponderIsText else { return .pass }
         if command || control { return .pass }
-        let pad = padIndex(characters)
+        let pad = padIndex(characters) ?? padIndex(keyCode: keyCode)
         if option, pad == nil { return .pass }
         if keyCode == 49 || characters == " " {
             return isRepeat ? .consume : .playToggle
         }
-        if characters == "f" || characters == "F" {
+        if keyCode == 3 || characters == "f" || characters == "F" {
             return isRepeat ? .consume : .fillOnce
         }
         if let pad {
@@ -400,6 +429,21 @@ nonisolated enum KeyboardRouter {
         case "6": return 5
         case "7": return 6
         case "8": return 7
+        default: return nil
+        }
+    }
+
+    /// Physical ANSI keyCodes for top-row 1–8 so Shift+1..8 ("!"…"*" on macOS) and non-Latin layouts still map.
+    static func padIndex(keyCode: UInt16) -> Int? {
+        switch keyCode {
+        case 18: return 0
+        case 19: return 1
+        case 20: return 2
+        case 21: return 3
+        case 23: return 4
+        case 22: return 5
+        case 26: return 6
+        case 28: return 7
         default: return nil
         }
     }
@@ -443,13 +487,16 @@ nonisolated struct MIDIMap: Codable, Equatable, Sendable, Hashable {
     private enum CodingKeys: String, CodingKey { case notes }
 
     init(notes: [MIDIBinding?]) {
-        if notes.count == 128 {
-            self.notes = notes
-        } else {
-            var fitted = [MIDIBinding?](repeating: nil, count: 128)
-            for index in 0..<min(128, notes.count) { fitted[index] = notes[index] }
-            self.notes = fitted
+        var fitted = [MIDIBinding?](repeating: nil, count: 128)
+        for index in 0..<min(128, notes.count) {
+            if let binding = notes[index], (0..<InputValidation.maxTracks).contains(binding.track) {
+                fitted[index] = MIDIBinding(
+                    track: binding.track,
+                    articulation: min(InputValidation.maxArticulations - 1, max(0, binding.articulation))
+                )
+            }
         }
+        self.notes = fitted
     }
 
     init(from decoder: Decoder) throws {
@@ -529,41 +576,102 @@ nonisolated struct MIDIHit: Equatable, Sendable {
 }
 
 /// One MIDI message stream. Note On velocity 0 is Note Off.
+/// System Real-Time (0xF8...0xFF) preserves running status per MIDI 1.0; SysEx is skipped cleanly.
 nonisolated enum MIDIPacketParser {
     static func events(bytes: [UInt8]) -> [MIDIEvent] {
         var events: [MIDIEvent] = []
+        bytes.withUnsafeBufferPointer { buffer in
+            parse(bytes: buffer) { events.append($0) }
+        }
+        return events
+    }
+
+    static func parse(bytes: UnsafeBufferPointer<UInt8>, _ emit: (MIDIEvent) -> Void) {
         var index = 0
         var status: UInt8 = 0
-        while index < bytes.count {
+        var inSysEx = false
+        let count = bytes.count
+        while index < count {
             let byte = bytes[index]
-            if byte >= 0x80 {
-                status = byte
+            // System Real-Time messages (0xF8...0xFF) can appear anywhere without altering running status.
+            if byte >= 0xF8 {
                 index += 1
-                if status >= 0xF0 { continue }
+                continue
             }
-            guard status >= 0x80 else {
+            if inSysEx {
+                if byte == 0xF7 {
+                    inSysEx = false
+                    index += 1
+                    continue
+                }
+                if byte >= 0x80 {
+                    // Unexpected status terminates SysEx; re-process this byte below.
+                    inSysEx = false
+                } else {
+                    index += 1
+                    continue
+                }
+            }
+            if byte >= 0x80 {
+                index += 1
+                if byte == 0xF0 {
+                    status = 0
+                    inSysEx = true
+                    continue
+                }
+                if byte >= 0xF0 {
+                    status = 0
+                    let skip: Int
+                    switch byte {
+                    case 0xF1, 0xF3: skip = 1
+                    case 0xF2: skip = 2
+                    default: skip = 0
+                    }
+                    for _ in 0..<skip where index < count && bytes[index] < 0x80 {
+                        index += 1
+                    }
+                    continue
+                }
+                status = byte
+            }
+            guard status >= 0x80, status < 0xF0 else {
                 index += 1
                 continue
             }
             let kind = status & 0xF0
             let channel = Int(status & 0x0F)
             let needed = (kind == 0xC0 || kind == 0xD0) ? 1 : 2
-            guard index + needed <= bytes.count else { break }
-            let data1 = Int(bytes[index])
-            let data2 = needed == 2 ? Int(bytes[index + 1]) : 0
-            index += needed
-            switch kind {
-            case 0x90:
-                events.append(.noteOn(channel: channel, note: data1, velocity: data2))
-            case 0x80:
-                events.append(.noteOff(channel: channel, note: data1, velocity: data2))
-            case 0xB0:
-                events.append(.controlChange(channel: channel, controller: data1, value: data2))
-            default:
-                break
+            guard index < count else { break }
+            let raw1 = bytes[index]
+            if raw1 >= 0x80 {
+                // Truncated message; re-sync on the new status byte.
+                continue
+            }
+            if needed == 2 {
+                guard index + 1 < count else { break }
+                let raw2 = bytes[index + 1]
+                if raw2 >= 0x80 {
+                    // Truncated 2-byte message; skip data1 and re-sync on raw2.
+                    index += 1
+                    continue
+                }
+                index += 2
+                let data1 = Int(raw1)
+                let data2 = Int(raw2)
+                switch kind {
+                case 0x90:
+                    emit(.noteOn(channel: channel, note: data1, velocity: data2))
+                case 0x80:
+                    emit(.noteOff(channel: channel, note: data1, velocity: data2))
+                case 0xB0:
+                    emit(.controlChange(channel: channel, controller: data1, value: data2))
+                default:
+                    break
+                }
+            } else {
+                index += 1
             }
         }
-        return events
     }
 }
 

@@ -10,10 +10,10 @@ struct TransportBarView: View {
     private let theme = ThemeStore.shared
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            wideRow
-                .frame(minWidth: AppLayout.transportWideMinWidth)
-            compactRows
+        TransportBarLayout(wideMinWidth: AppLayout.transportWideMinWidth) {
+            primaryGroup
+            barDivider
+            secondaryGroup
         }
         .frame(maxWidth: .infinity, minHeight: AppLayout.transportBarHeight, alignment: .topLeading)
         .padding(.horizontal, 14)
@@ -21,14 +21,19 @@ struct TransportBarView: View {
         .glassPanel()
     }
 
-    private var wideRow: some View {
+    private var primaryGroup: some View {
         HStack(spacing: 12) {
             themeToggle
             playButton
             FillControlView(sequencer: sequencer)
             bpmControls
             PatternSlotsView(sequencer: sequencer)
-            barDivider
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var secondaryGroup: some View {
+        HStack(spacing: 12) {
             swingControl
             humanizeControl
             velocityHumanizeControl
@@ -38,30 +43,7 @@ struct TransportBarView: View {
             Spacer(minLength: 8)
             patternOps
         }
-    }
-
-    private var compactRows: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                themeToggle
-                playButton
-                FillControlView(sequencer: sequencer)
-                bpmControls
-                PatternSlotsView(sequencer: sequencer)
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: 12) {
-                swingControl
-                humanizeControl
-                velocityHumanizeControl
-                velocityInputControl
-                GrooveControlView(sequencer: sequencer)
-                recordControl
-                Spacer(minLength: 8)
-                patternOps
-            }
-            .frame(minHeight: AppLayout.sequencerControlBarHeight)
-        }
+        .frame(minHeight: AppLayout.sequencerControlBarHeight)
     }
 
     private var playButton: some View {
@@ -130,12 +112,14 @@ struct TransportBarView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("transport.bpm.minus")
+                .accessibilityLabel("Decrease BPM")
 
                 VStack(spacing: 1) {
                     Text("\(Int(sequencer.bpm))")
                         .font(.system(size: 32, weight: .bold, design: .monospaced))
-                        .foregroundColor(theme.style.isLight ? Color(hex: "1FB84A") : .white)
-                        .shadow(color: theme.style.isLight ? Color(hex: "36E067").opacity(0.55) : .clear, radius: 4)
+                        .foregroundColor(theme.style.isLight ? AppTheme.bpmLightText : .white)
+                        .shadow(color: theme.style.isLight ? AppTheme.bpmLightGlow.opacity(0.45) : .clear, radius: 4)
                         .contentTransition(.numericText())
                         .frame(width: 68)
                         .accessibilityIdentifier("transport.bpm")
@@ -195,6 +179,7 @@ struct TransportBarView: View {
         }
         .buttonStyle(.plain)
         .help(theme.style.isLight ? "Тёмная тема" : "Светлая тема Studio Light")
+        .accessibilityLabel(theme.style.isLight ? "Switch to Dark theme" : "Switch to Studio Light theme")
         .accessibilityIdentifier("transport.theme")
     }
 
@@ -221,7 +206,7 @@ struct TransportBarView: View {
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
                 .foregroundColor(AppTheme.textTertiary)
             Slider(value: $sequencer.humanize, in: 0...100, step: 5)
-                .tint(Color(hex: "30D158"))
+                .tint(AppTheme.effectGreen)
                 .frame(minWidth: 70, idealWidth: 100, maxWidth: 140)
             Text("\(Int(sequencer.humanize))%")
                 .font(.system(.caption, design: .monospaced).weight(.medium))
@@ -403,7 +388,78 @@ struct TransportBarView: View {
     }
 
     private var barDivider: some View {
-        Divider().frame(height: 22).overlay(Color.gray.opacity(0.3))
+        Divider().frame(maxHeight: 22).overlay(Color.gray.opacity(0.3))
+    }
+}
+
+/// Synchronous single-pass responsive layout replacing `ViewThatFits` in `TransportBarView`.
+/// Instantiates only one copy of the transport controls (halving AppKit widgets and AX nodes).
+private struct TransportBarLayout: Layout {
+    let wideMinWidth: CGFloat
+    let horizontalSpacing: CGFloat = 12
+    let verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 3 else { return .zero }
+        let width = proposal.width ?? wideMinWidth
+        let primarySize = subviews[0].sizeThatFits(.unspecified)
+        let dividerSize = subviews[1].sizeThatFits(.unspecified)
+
+        if width >= wideMinWidth {
+            let remaining = max(0, width - primarySize.width - dividerSize.width - horizontalSpacing * 2)
+            let secondarySize = subviews[2].sizeThatFits(ProposedViewSize(width: remaining, height: nil))
+            return CGSize(width: width, height: max(primarySize.height, secondarySize.height))
+        } else {
+            let secondarySize = subviews[2].sizeThatFits(ProposedViewSize(width: width, height: nil))
+            return CGSize(width: width, height: primarySize.height + verticalSpacing + secondarySize.height)
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let primarySize = subviews[0].sizeThatFits(.unspecified)
+        let dividerSize = subviews[1].sizeThatFits(.unspecified)
+
+        if bounds.width >= wideMinWidth {
+            let remaining = max(0, bounds.width - primarySize.width - dividerSize.width - horizontalSpacing * 2)
+            let secondarySize = subviews[2].sizeThatFits(ProposedViewSize(width: remaining, height: nil))
+            let midY = bounds.midY
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(primarySize)
+            )
+            let divX = bounds.minX + primarySize.width + horizontalSpacing
+            subviews[1].place(
+                at: CGPoint(x: divX, y: midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(dividerSize)
+            )
+            let secX = divX + dividerSize.width + horizontalSpacing
+            subviews[2].place(
+                at: CGPoint(x: secX, y: midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: remaining, height: secondarySize.height)
+            )
+        } else {
+            let secondarySize = subviews[2].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: min(primarySize.width, bounds.width), height: primarySize.height)
+            )
+            // Hide divider cleanly in two-row mode.
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: 0, height: 0)
+            )
+            subviews[2].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + primarySize.height + verticalSpacing),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: secondarySize.height)
+            )
+        }
     }
 }
 

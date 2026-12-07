@@ -1,15 +1,19 @@
 import SwiftUI
 struct SequencerView: View {
     @Bindable var sequencer: SequencerEngine
+    var showsLayoutForSnapshot: Bool = false
+    private let theme = ThemeStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     
-    init(sequencer: SequencerEngine) {
+    init(sequencer: SequencerEngine, showsLayoutForSnapshot: Bool = false) {
         self.sequencer = sequencer
+        self.showsLayoutForSnapshot = showsLayoutForSnapshot
     }
     
     var body: some View {
         VStack(spacing: 0) {
-            // Clock and step count read the playhead. The step grid below does not.
-            SequencerTopBar(sequencer: sequencer)
+            // Clock and step count. Live beat dots run on CALayer so playback never triggers SwiftUI layout.
+            SequencerTopBar(sequencer: sequencer, showsLayoutForSnapshot: showsLayoutForSnapshot)
             
             Divider()
                 .overlay(AppTheme.accent.opacity(0.12))
@@ -17,10 +21,9 @@ struct SequencerView: View {
                 .padding(.vertical, 3)
             
             // ── Step Number Header ──
-            // Reads groove settings and step count only, never the playhead.
+            // Reads groove settings and step count only, aligned directly with trackArea below.
             SequencerStepHeader(sequencer: sequencer)
-            .frame(height: 16)
-            .padding(.horizontal, 8)
+                .frame(height: 16)
             
             Divider()
                 .overlay(AppTheme.accent.opacity(0.08))
@@ -36,28 +39,48 @@ struct SequencerView: View {
     }
 
     /// Eight rows at 26…44 pt. Shorter than that, the same grid scrolls and the playhead scrolls with it.
+    /// Direct height check inside GeometryReader replaces ViewThatFits, halving measured controls.
     private var trackArea: some View {
         GeometryReader { proxy in
             let count = CGFloat(max(sequencer.tracks.count, 1))
             let gaps = CGFloat(max(sequencer.tracks.count - 1, 0)) * AppLayout.sequencerTrackSpacing
-            let available = max(0, proxy.size.height - gaps)
-            let fitted = min(AppLayout.sequencerRowMax, max(AppLayout.sequencerRowMin, floor(available / count)))
-            ViewThatFits(in: .vertical) {
+            let laneH: CGFloat = sequencer.tracks.isEmpty ? 0 : 30
+            let minTotal = count * AppLayout.sequencerRowMin + gaps + laneH
+            if proxy.size.height >= minTotal || showsLayoutForSnapshot {
+                let available = max(0, proxy.size.height - gaps - laneH)
+                let fitted = min(AppLayout.sequencerRowMax, max(AppLayout.sequencerRowMin, floor(available / count)))
                 trackGrid(rowHeight: fitted)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            } else {
                 ScrollView(.vertical) {
                     trackGrid(rowHeight: AppLayout.sequencerRowMin)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
             }
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
         }
+    }
+
+    private var selectedTrack: Int {
+        let picked = SoundEditorRouter.shared.trackIndex ?? 0
+        return sequencer.tracks.indices.contains(picked) ? picked : 0
     }
 
     private func trackGrid(rowHeight: CGFloat) -> some View {
         SequencerTracksView(sequencer: sequencer, rowHeight: rowHeight)
-            .overlayPreferenceValue(StepColumnKey.self) { anchors in
-                PlayheadOverlay(sequencer: sequencer, anchors: anchors)
+            .overlay {
+                if !showsLayoutForSnapshot {
+                    LivePlayheadLayerView(
+                        sequencer: sequencer,
+                        trackCount: sequencer.tracks.count,
+                        stepCount: sequencer.stepCount.rawValue,
+                        rowHeight: rowHeight,
+                        selectedTrack: selectedTrack,
+                        themeStyle: theme.style,
+                        reduceMotion: reduceMotion
+                    )
+                    .allowsHitTesting(false)
+                }
             }
     }
 }
@@ -65,18 +88,33 @@ struct SequencerView: View {
 // MARK: - Top bar (playhead clock). Kept out of the step grid.
 struct SequencerTopBar: View {
     @Bindable var sequencer: SequencerEngine
+    var showsLayoutForSnapshot: Bool = false
 
     var body: some View {
-        BeatClockView(
-            currentStep: sequencer.currentStep,
-            isPlaying: sequencer.isPlaying,
-            stepCount: sequencer.stepCount,
-            onSelectStepCount: { sc in
-                withAnimation(.spring(response: 0.2)) {
-                    sequencer.stepCount = sc
+        if showsLayoutForSnapshot {
+            BeatClockView(
+                currentStep: sequencer.currentStep,
+                isPlaying: sequencer.isPlaying,
+                stepCount: sequencer.stepCount,
+                showsLayoutForSnapshot: true,
+                onSelectStepCount: { sc in
+                    withAnimation(.spring(response: 0.2)) {
+                        sequencer.stepCount = sc
+                    }
                 }
-            }
-        )
+            )
+        } else {
+            BeatClockView(
+                stepCount: sequencer.stepCount,
+                sequencer: sequencer,
+                showsLayoutForSnapshot: false,
+                onSelectStepCount: { sc in
+                    withAnimation(.spring(response: 0.2)) {
+                        sequencer.stepCount = sc
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -293,19 +331,25 @@ struct SequencerRowView: View {
                         .shadow(color: track.isMuted ? AppTheme.accentMute.opacity(0.5) : .clear, radius: 5)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Mute \(track.soundPreset.name)")
+                .accessibilityValue(track.isMuted ? "on" : "off")
+                .accessibilityAddTraits(track.isMuted ? .isSelected : [])
                 
                 Button(action: {
                     withAnimation(.spring(response: 0.2)) { track.isSolo.toggle() }
                 }) {
                     Text("S")
                         .font(.system(.caption, design: .monospaced).weight(.bold))
-                        .foregroundColor(track.isSolo ? AppTheme.onAccent : AppTheme.textTertiary)
+                        .foregroundColor(track.isSolo ? AppTheme.onWarning : AppTheme.textTertiary)
                         .frame(width: 26, height: 26)
                         .background(RoundedRectangle(cornerRadius: 5).fill(track.isSolo ? AppTheme.accentWarning : Color.clear))
                         .overlay(RoundedRectangle(cornerRadius: 5).stroke(track.isSolo ? Color.clear : Color.gray.opacity(0.3), lineWidth: 1))
                         .shadow(color: track.isSolo ? AppTheme.accentWarning.opacity(0.5) : .clear, radius: 5)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Solo \(track.soundPreset.name)")
+                .accessibilityValue(track.isSolo ? "on" : "off")
+                .accessibilityAddTraits(track.isSolo ? .isSelected : [])
             }
             .frame(width: AppLayout.sequencerMuteWidth)
             
@@ -313,9 +357,10 @@ struct SequencerRowView: View {
             HStack(spacing: 4) {
                 Image(systemName: "speaker.fill")
                     .font(.system(size: 9))
-                    .foregroundColor(padColor.opacity(0.7))
+                    .foregroundColor(padColor.opacity(0.75))
                 Slider(value: $track.volume, in: 0...1)
-                    .tint(padColor.opacity(0.8))
+                    .tint(padColor.opacity(0.85))
+                    .accessibilityLabel("Volume \(track.soundPreset.name)")
                     .onChange(of: track.volume) { _, newVal in
                         AudioEngineManager.shared.setTrackVolume(newVal, trackIndex: trackIndex)
                     }
@@ -326,15 +371,16 @@ struct SequencerRowView: View {
             // ── Pan Slider ──
             HStack(spacing: 4) {
                 Text("L")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(AppTheme.textTertiary)
                 Slider(value: $track.pan, in: -1...1)
-                    .tint(padColor.opacity(0.6))
+                    .tint(padColor.opacity(0.65))
+                    .accessibilityLabel("Pan \(track.soundPreset.name)")
                     .onChange(of: track.pan) { _, newVal in
                         AudioEngineManager.shared.setTrackPan(newVal, trackIndex: trackIndex)
                     }
                 Text("R")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundColor(AppTheme.textTertiary)
             }
             .frame(width: AppLayout.sequencerPanWidth)
@@ -357,7 +403,7 @@ struct SequencerRowView: View {
 
     private var trackNameColor: Color {
         if track.isMuted { return AppTheme.textTertiary }
-        if showsLane { return padColor }
+        if showsLane { return AppTheme.padAccentText(for: trackIndex) }
         return AppTheme.textPrimary
     }
 
@@ -429,11 +475,9 @@ struct SequencerStepHeader: View {
     /// Thin 1×4 pt tick under the digit, shifted by offset × cell width. Hidden when |offset| < 0.01.
     @ViewBuilder private func tick(_ offset: Double) -> some View {
         if abs(offset) >= GrooveTicks.minVisible {
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(AppTheme.accent)
-                    .frame(width: 1, height: 4)
-                    .position(x: geo.size.width / 2 + offset * geo.size.width, y: 2)
+            Canvas { context, size in
+                let x = size.width / 2 + CGFloat(offset) * size.width
+                context.fill(Path(CGRect(x: x - 0.5, y: 0, width: 1, height: 4)), with: .color(AppTheme.accent))
             }
             .frame(height: 4)
             .allowsHitTesting(false)

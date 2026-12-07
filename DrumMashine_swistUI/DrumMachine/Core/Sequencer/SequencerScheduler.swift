@@ -98,11 +98,13 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
     private var pendingArticulation = [Int](repeating: 0, count: 16)
     private var pendingTime = [Int64](repeating: 0, count: 16)
 
-    private let publishedAnchor = Atomic<Int64>(0)
-    private let publishedSamplesBits = Atomic<UInt64>(0)
-    private let publishedStepNumber = Atomic<Int>(0)
-    private let publishedStepCount = Atomic<Int>(16)
-    private let publishedPlaying = Atomic<Int>(0)
+    private let publishedTransport = Mutex(TransportPosition(
+        anchor: 0,
+        samplesPerStep: 6_000,
+        stepNumberAtAnchor: 0,
+        stepCount: 16,
+        isPlaying: false
+    ))
 
     init(voiceEngine: VoiceEngine, sampleRate: Double) {
         self.voiceEngine = voiceEngine
@@ -123,13 +125,7 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
     }
 
     func transport() -> TransportPosition {
-        TransportPosition(
-            anchor: publishedAnchor.load(ordering: .acquiring),
-            samplesPerStep: Double(bitPattern: publishedSamplesBits.load(ordering: .acquiring)),
-            stepNumberAtAnchor: publishedStepNumber.load(ordering: .acquiring),
-            stepCount: publishedStepCount.load(ordering: .acquiring),
-            isPlaying: publishedPlaying.load(ordering: .acquiring) != 0
-        )
+        publishedTransport.withLock { $0 }
     }
 
     /// `timer` is false in offline tests, which drive `scheduleDue(now:)` themselves.
@@ -162,7 +158,7 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
             voiceEngine.setAcceptedGeneration(generation)
             let fade = max(1, Int((0.005 * sampleRate).rounded()))
             voiceEngine.stopAll(fadeFrames: fade)
-            publishedPlaying.store(0, ordering: .releasing)
+            publishedTransport.withLock { $0.isPlaying = false }
         }
     }
 
@@ -193,7 +189,7 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
             voiceEngine.setAcceptedGeneration(generation)
             let fade = max(1, Int((0.005 * sampleRate).rounded()))
             voiceEngine.stopAll(fadeFrames: fade)
-            publishedPlaying.store(0, ordering: .releasing)
+            publishedTransport.withLock { $0.isPlaying = false }
             return SchedulerCheckpoint(wasPlaying: wasPlaying, step: step)
         }
     }
@@ -259,7 +255,8 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
             reanchor(snap)
         }
         pushGains(snap)
-        publishedStepCount.store(max(snap.stepCount, 1), ordering: .releasing)
+        let clampedSteps = max(snap.stepCount, 1)
+        publishedTransport.withLock { $0.stepCount = clampedSteps }
         let horizon = now + lookaheadFrames
         var budget = 256
         while budget > 0 {
@@ -337,12 +334,13 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
                 sessionPercent: snap.humanizeVelocity,
                 dynamicsHumanize: Double(track.dynamicsHumanize)
             )
+            let safeVel = InputValidation.clampFinite(step.velocity, 0, 1, default: 0.8)
             if !step.accent && spread == 0 {
-                pendingVelocity[pending] = grooved ? min(1, max(0, step.velocity * velMul)) : step.velocity
+                pendingVelocity[pending] = grooved ? min(1, max(0, safeVel * velMul)) : safeVel
             } else {
                 let signed = spread > 0 ? nextUnitSigned() : 0
                 pendingVelocity[pending] = VelocityMath.resolve(
-                    velocity: step.velocity,
+                    velocity: safeVel,
                     accent: step.accent,
                     accentAmount: snap.accentAmount,
                     grooveMultiplier: grooved ? velMul : nil,
@@ -384,20 +382,25 @@ nonisolated final class SequencerScheduler: @unchecked Sendable {
 
     private func pushGains(_ snap: PatternSnapshot) {
         for (index, track) in snap.tracks.enumerated() where index < sentGain.count {
-            if sentGain[index] != track.volume || sentPan[index] != track.pan {
-                sentGain[index] = track.volume
-                sentPan[index] = track.pan
-                voiceEngine.setTrackGain(track: index, gain: track.volume, pan: track.pan, lane: .sequencer)
+            let safeVol = InputValidation.clampFinite(track.volume, 0, 1, default: 1)
+            let safePan = InputValidation.clampFinite(track.pan, -1, 1, default: 0)
+            if sentGain[index] != safeVol || sentPan[index] != safePan {
+                sentGain[index] = safeVol
+                sentPan[index] = safePan
+                voiceEngine.setTrackGain(track: index, gain: safeVol, pan: safePan, lane: .sequencer)
             }
         }
     }
 
     private func publish(stepCount: Int) {
-        publishedAnchor.store(anchor, ordering: .releasing)
-        publishedSamplesBits.store(samplesPerStep.bitPattern, ordering: .releasing)
-        publishedStepNumber.store(stepNumberAtAnchor, ordering: .releasing)
-        publishedStepCount.store(max(stepCount, 1), ordering: .releasing)
-        publishedPlaying.store(playing ? 1 : 0, ordering: .releasing)
+        let next = TransportPosition(
+            anchor: anchor,
+            samplesPerStep: samplesPerStep,
+            stepNumberAtAnchor: stepNumberAtAnchor,
+            stepCount: max(stepCount, 1),
+            isPlaying: playing
+        )
+        publishedTransport.withLock { $0 = next }
     }
 
     private func nextUnit01() -> Double {

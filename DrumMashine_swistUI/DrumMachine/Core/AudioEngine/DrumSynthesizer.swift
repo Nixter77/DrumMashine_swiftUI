@@ -14,6 +14,9 @@ nonisolated enum DrumSynthesizer {
     private static func finalize(_ samples: [Float], sampleRate: Double) -> [Float] {
         guard !samples.isEmpty else { return samples }
         var copy = samples
+        for i in copy.indices where !copy[i].isFinite {
+            copy[i] = 0
+        }
         var maxVal: Float = 0
         vDSP_maxmgv(copy, 1, &maxVal, vDSP_Length(copy.count))
 
@@ -48,7 +51,9 @@ nonisolated enum DrumSynthesizer {
 
     /// How long a one-pole exponential needs to fall to −60 dB.
     private static func decayDuration(tau: Double, minimum: Double) -> Double {
-        max(minimum, max(0.005, tau) * log(1000))
+        let safeTau = InputValidation.clampFinite(tau, 0.005, 10.0, default: 0.1)
+        let safeMin = InputValidation.clampFinite(minimum, 0.005, 10.0, default: 0.05)
+        return max(safeMin, safeTau * log(1000))
     }
     
     // MARK: - DSP Components
@@ -94,8 +99,10 @@ nonisolated enum DrumSynthesizer {
         let alpha: Double
         
         init(cutoff: Double, sampleRate: Double) {
-            let rc = 1.0 / (2.0 * .pi * cutoff)
-            let dt = 1.0 / sampleRate
+            let safeCutoff = cutoff.isFinite ? max(1.0, cutoff) : 1000.0
+            let safeRate = sampleRate.isFinite ? max(8_000.0, sampleRate) : 48_000.0
+            let rc = 1.0 / (2.0 * .pi * safeCutoff)
+            let dt = 1.0 / safeRate
             self.alpha = rc / (rc + dt)
         }
         
@@ -113,8 +120,10 @@ nonisolated enum DrumSynthesizer {
         let alpha: Double
         
         init(cutoff: Double, sampleRate: Double) {
-            let rc = 1.0 / (2.0 * .pi * cutoff)
-            let dt = 1.0 / sampleRate
+            let safeCutoff = cutoff.isFinite ? max(1.0, cutoff) : 1000.0
+            let safeRate = sampleRate.isFinite ? max(8_000.0, sampleRate) : 48_000.0
+            let rc = 1.0 / (2.0 * .pi * safeCutoff)
+            let dt = 1.0 / safeRate
             self.alpha = dt / (rc + dt)
         }
         
@@ -610,7 +619,7 @@ nonisolated enum DrumSynthesizer {
         var buffer = [Float](repeating: 0, count: count)
         var hpf = OnePoleHPF(cutoff: (params.hpHz ?? 800.0) * clapShift, sampleRate: sampleRate)
         var lpf = OnePoleLPF(cutoff: (params.lpHz ?? 2500.0) * clapShift, sampleRate: sampleRate)
-        let burstCount = max(1, params.bursts ?? 3)
+        let burstCount = min(32, max(1, params.bursts ?? 3))
         let spacing = params.spacing ?? 0.012
         let bursts = (0..<burstCount).map { Double($0) * spacing }
         let tailLevel = params.tailLevel ?? 0.4
@@ -875,7 +884,7 @@ nonisolated enum DrumSynthesizer {
                 buffer[i] = Float(sig * exp(-t / tau))
             }
         case .noise:
-            let bursts = max(1, params.bursts ?? 1)
+            let bursts = min(32, max(1, params.bursts ?? 1))
             let spacing = params.spacing ?? 0.015
             var band = Biquad.bandpass(
                 cutoff: (params.bandHz ?? 6000) * pitchFactor,
@@ -1026,7 +1035,7 @@ nonisolated enum DrumSynthesizer {
     /// Peak stays at or below the 0.5 the buffer already had.
     static func applyToneAndLevel(_ buffer: inout [Float], preset: SoundPreset, sampleRate: Double) {
         guard !buffer.isEmpty, sampleRate > 0 else { return }
-        let tone = Double(min(max(preset.toneFilter ?? 0, -1), 1))
+        let tone = Double(InputValidation.clampFinite(preset.toneFilter ?? 0, -1, 1, default: 0))
         if abs(tone) > 0.01 {
             var before: Float = 0
             vDSP_maxmgv(buffer, 1, &before, vDSP_Length(buffer.count))
@@ -1046,8 +1055,8 @@ nonisolated enum DrumSynthesizer {
         // Legacy presets stay clamped to 1, which is how the golden buffers were rendered.
         // A dynamics preset may sit above 1 so a quiet model can meet the kit hierarchy.
         let level: Float = preset.dynamics == nil
-            ? min(max(preset.volume, 0), 1)
-            : max(preset.volume, 0)
+            ? InputValidation.clampFinite(preset.volume, 0, 1, default: 1)
+            : InputValidation.clampFinite(preset.volume, 0, 32, default: 1)
         if level != 1 {
             var level = level
             vDSP_vsmul(buffer, 1, &level, &buffer, 1, vDSP_Length(buffer.count))
@@ -1103,8 +1112,8 @@ nonisolated enum DrumSynthesizer {
     }
 
     private static func rawVoice(_ preset: SoundPreset, sampleRate: Double) -> [Float] {
-        let decay = Double(preset.decay)
-        let pitch = Double(preset.pitch)
+        let decay = Double(InputValidation.clampFinite(preset.decay, 0, 10, default: 0.1))
+        let pitch = Double(InputValidation.clampFinite(preset.pitch, -48, 48, default: 0))
         let synth = preset.synth
         let hatOpen = synth?.hat?.open ?? (decay > 0.15)
 
@@ -1142,10 +1151,13 @@ nonisolated enum DrumSynthesizer {
     private static func applyADSR(_ samples: inout [Float], preset: SoundPreset, sampleRate: Double) {
         let count = samples.count
         guard count > 1, sampleRate > 0 else { return }
-        let sustain = min(1, max(0, preset.sustain))
-        let attack = min(count - 1, max(0, Int((Double(max(0, preset.attack)) * sampleRate).rounded())))
-        let decay = min(count, max(0, Int((Double(max(0, preset.decay)) * sampleRate).rounded())))
-        let release = min(count - 1, max(0, Int((Double(max(0, preset.release)) * sampleRate).rounded())))
+        let sustain = InputValidation.clampFinite(preset.sustain, 0, 1, default: 1)
+        let safeAttack = Double(InputValidation.clampFinite(preset.attack, 0, 10, default: 0))
+        let safeDecay = Double(InputValidation.clampFinite(preset.decay, 0, 10, default: 0.1))
+        let safeRelease = Double(InputValidation.clampFinite(preset.release, 0, 10, default: 0.1))
+        let attack = min(count - 1, max(0, Int((safeAttack * sampleRate).rounded())))
+        let decay = min(count, max(0, Int((safeDecay * sampleRate).rounded())))
+        let release = min(count - 1, max(0, Int((safeRelease * sampleRate).rounded())))
         let releaseStart = count - release
         let curved = preset.style != .legacy
 
@@ -1271,7 +1283,8 @@ nonisolated enum DrumSynthesizer {
         let dynamics = preset.dynamics ?? Dynamics()
         let layerCount = dynamics.resolvedLayers
         let rrCount = dynamics.resolvedRoundRobin
-        let specs = (preset.articulations?.isEmpty == false) ? preset.articulations! : [ArticulationSpec()]
+        let rawSpecs = (preset.articulations?.isEmpty == false) ? preset.articulations! : [ArticulationSpec()]
+        let specs = Array(rawSpecs.prefix(InputValidation.maxArticulations))
         var hi = [Float]()
         var ref = [Float]()
         hi.reserveCapacity(layerCount)
@@ -1456,11 +1469,12 @@ nonisolated enum DrumSynthesizer {
         pitch: Float,
         sampleRoot: URL?
     ) -> [Float]? {
+        guard let safeFile = InputValidation.safeSampleFileName(file) else { return nil }
         if let root = sampleRoot {
-            let raw = SampleImporter.render(fileName: file, sampleRoot: root, sampleRate: sampleRate, pitch: pitch)
+            let raw = SampleImporter.render(fileName: safeFile, sampleRoot: root, sampleRate: sampleRate, pitch: pitch)
             if raw.contains(where: { $0 != 0 }) { return raw }
         }
-        guard let url = BundledSamples.url(for: file) else { return nil }
+        guard let url = BundledSamples.url(for: safeFile) else { return nil }
         let raw = SampleImporter.render(
             fileName: url.lastPathComponent,
             sampleRoot: url.deletingLastPathComponent(),

@@ -34,11 +34,7 @@ struct PadsGridView: View {
                 ForEach(0..<8, id: \.self) { index in
                     DrumPadView(pad: pads[index], padIndex: index) { hit in
                         AudioEngineManager.shared.trigger(trackIndex: index, velocity: hit.velocity, chokeGroup: padChokeGroup(track: index))
-                        if let seq = sequencer {
-                            Task { @MainActor in
-                                seq.recordPadHit(trackIndex: index, velocity: hit.velocity, accent: hit.accent)
-                            }
-                        }
+                        sequencer?.recordPadHit(trackIndex: index, velocity: hit.velocity, accent: hit.accent)
                     } onLongPress: {
                         withAnimation(.spring(response: 0.3)) {
                             editingPadIndex = index
@@ -49,6 +45,7 @@ struct PadsGridView: View {
                     .withChokeBadge(chokeBadge(track: index))
                     .withPresetName(presetName(track: index))
                     .withPressure(sequencer?.padVelocityMode == .pressure)
+                    .withSequencer(sequencer)
                     .withHitResolver { y, height, pressure, option, shift in
                         PadVelocity.interpret(
                             mode: sequencer?.padVelocityMode ?? .fixed,
@@ -62,11 +59,8 @@ struct PadsGridView: View {
                         )
                     }
                     .dropDestination(for: URL.self) { urls, _ in
-                        guard let url = urls.first, let sequencer else { return false }
-                        let track = index
-                        Task { @MainActor in
-                            SampleImporter.place(url, onTrack: track, sequencer: sequencer)
-                        }
+                        guard let url = urls.first, url.isFileURL, let sequencer else { return false }
+                        SampleImporter.place(url, onTrack: index, sequencer: sequencer)
                         return true
                     }
                     .dropDestination(for: String.self) { values, _ in
@@ -113,7 +107,7 @@ struct PadsGridView: View {
                         sequencer?.notePadSoundEdited()
                     }
                 ),
-                padColor: AppTheme.padColors[idx]
+                padColor: AppTheme.padColors.indices.contains(idx) ? AppTheme.padColors[idx] : AppTheme.accent
             ) {
                 withAnimation(.spring(response: 0.3)) {
                     editingPadIndex = nil

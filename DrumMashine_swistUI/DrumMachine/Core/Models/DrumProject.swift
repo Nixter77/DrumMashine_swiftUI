@@ -58,10 +58,35 @@ extension DrumProject {
         session = try container.decodeIfPresent(SessionState.self, forKey: .session) ?? SessionState(tracks: [])
         slots = try container.decodeIfPresent(PatternLibrary.self, forKey: .slots)
             ?? PatternLibrary(patterns: [], activePatternIndex: 0)
+        guard slots.patterns.count <= InputValidation.maxPatternSlots else {
+            throw PersistenceError.unreadable(file: "drumproj", reason: "too many pattern slots")
+        }
         userPresets = try container.decodeIfPresent([SoundPreset].self, forKey: .userPresets) ?? []
+        guard userPresets.count <= InputValidation.maxProjectUserPresets else {
+            throw PersistenceError.unreadable(file: "drumproj", reason: "too many user presets")
+        }
         kits = try container.decodeIfPresent([DrumKit].self, forKey: .kits) ?? []
+        guard kits.count <= InputValidation.maxProjectKits else {
+            throw PersistenceError.unreadable(file: "drumproj", reason: "too many kits")
+        }
         samples = try container.decodeIfPresent([ProjectSample].self, forKey: .samples) ?? []
+        guard samples.count <= InputValidation.maxProjectSamples else {
+            throw PersistenceError.unreadable(file: "drumproj", reason: "too many samples")
+        }
+        var totalSampleBytes = 0
+        for sample in samples {
+            guard sample.data.count <= InputValidation.maxProjectSampleBytes else {
+                throw PersistenceError.unreadable(file: "drumproj", reason: "sample exceeds 50 MB limit")
+            }
+            totalSampleBytes += sample.data.count
+            guard totalSampleBytes <= InputValidation.maxProjectTotalSampleBytes else {
+                throw PersistenceError.unreadable(file: "drumproj", reason: "total samples exceed 100 MB limit")
+            }
+        }
         scenes = try container.decodeIfPresent([EffectScene].self, forKey: .scenes) ?? []
+        guard scenes.count <= InputValidation.maxProjectScenes else {
+            throw PersistenceError.unreadable(file: "drumproj", reason: "too many effect scenes")
+        }
     }
 
     nonisolated func encoded() throws -> Data {
@@ -74,7 +99,10 @@ extension DrumProject {
     }
 
     nonisolated static func decode(_ data: Data) throws -> DrumProject {
-        try JSONDecoder().decode(DrumProject.self, from: data)
+        guard data.count <= InputValidation.maxProjectFileBytes else {
+            throw PersistenceError.unreadable(file: "drumproj", reason: "project file exceeds 100 MB limit")
+        }
+        return try JSONDecoder().decode(DrumProject.self, from: data)
     }
 }
 
@@ -141,6 +169,13 @@ extension DrumProject {
         presets: UserPresetStore,
         mode: ProjectImportMode
     ) throws {
+        guard !patterns.isWritesBlocked, !session.isWritesBlocked, !presets.isWritesBlocked else {
+            throw PersistenceError.failed(
+                operation: .write,
+                file: "drumproj",
+                reason: "нельзя импортировать поверх файлов более новой версии"
+            )
+        }
         if mode == .replace {
             try Self.backup(directory: patterns.directory)
         }
@@ -172,14 +207,15 @@ extension DrumProject {
     private static func backup(directory: URL) throws {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        formatter.dateFormat = "yyyyMMdd-HHmmssSSS"
+        let suffix = UUID().uuidString.prefix(6)
         let folder = directory
             .appendingPathComponent("Backups", isDirectory: true)
-            .appendingPathComponent("project-\(formatter.string(from: Date()))", isDirectory: true)
+            .appendingPathComponent("project-\(formatter.string(from: Date()))-\(suffix)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for name in ["patterns.json", "session.json", "user_presets.json", "user_kits.json", "effect_scenes.json"] {
+        for name in ["patterns.json", "session.json", "user_presets.json", "user_kits.json", "effect_scenes.json", "user_grooves.json"] {
             let source = directory.appendingPathComponent(name)
-            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            guard InputValidation.isRegularNonSymlinkFile(at: source, inside: directory) else { continue }
             try FileManager.default.copyItem(at: source, to: folder.appendingPathComponent(name))
         }
         let samples = directory.appendingPathComponent("Samples", isDirectory: true)
@@ -232,39 +268,54 @@ extension DrumProject {
         let folder = directory.appendingPathComponent("Samples", isDirectory: true)
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: folder,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
         return urls.compactMap { url in
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
-            guard let data = try? Data(contentsOf: url) else { return nil }
+            guard InputValidation.safeSampleFileName(url.lastPathComponent) != nil,
+                  InputValidation.isRegularNonSymlinkFile(at: url, inside: folder) else { return nil }
+            guard let data = try? InputValidation.readBoundedData(
+                from: url,
+                maxBytes: InputValidation.maxProjectSampleBytes,
+                inside: folder
+            ) else { return nil }
             return ProjectSample(fileName: url.lastPathComponent, originalName: url.lastPathComponent, data: data)
         }.sorted { $0.fileName < $1.fileName }
     }
 
     @MainActor
     private static func writeSamples(_ samples: [ProjectSample], to folder: URL, replacing: Bool) throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        var seenCaseFolded: Set<String> = []
         if replacing {
-            let existing = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            for url in existing {
-                try FileManager.default.removeItem(at: url)
+            let staging = folder.deletingLastPathComponent()
+                .appendingPathComponent(".Samples.staging.\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
+            for sample in samples {
+                guard let name = safeSampleName(sample.fileName) else { continue }
+                let folded = name.lowercased()
+                guard seenCaseFolded.insert(folded).inserted else { continue }
+                guard let url = InputValidation.safeSampleURL(named: name, inside: staging) else { continue }
+                try sample.data.write(to: url, options: .atomic)
             }
-        }
-        for sample in samples {
-            guard let name = safeSampleName(sample.fileName) else { continue }
-            let url = folder.appendingPathComponent(name)
-            if !replacing, FileManager.default.fileExists(atPath: url.path) { continue }
-            try sample.data.write(to: url, options: .atomic)
+            _ = try fm.replaceItemAt(folder, withItemAt: staging)
+        } else {
+            for sample in samples {
+                guard let name = safeSampleName(sample.fileName) else { continue }
+                let folded = name.lowercased()
+                guard seenCaseFolded.insert(folded).inserted else { continue }
+                guard let url = InputValidation.safeSampleURL(named: name, inside: folder) else { continue }
+                if fm.fileExists(atPath: url.path) { continue }
+                try sample.data.write(to: url, options: .atomic)
+            }
         }
     }
 
-    /// Keeps a sample inside the Samples folder. Rejects paths that climb out of it.
+    /// Keeps a sample inside the Samples folder. Rejects traversal, control chars, and non-audio extensions.
     private static func safeSampleName(_ name: String) -> String? {
-        let base = (name as NSString).lastPathComponent
-        guard base == name, !base.isEmpty, !base.hasPrefix("."), base != ".", base != ".." else { return nil }
-        guard !base.contains("/"), !base.contains(":") else { return nil }
-        return base
+        InputValidation.safeSampleFileName(name)
     }
 }
 
@@ -283,7 +334,8 @@ nonisolated struct DrumProjectFile: FileDocument {
     }
 
     init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents else {
+        guard let data = configuration.file.regularFileContents,
+              data.count <= InputValidation.maxProjectFileBytes else {
             throw CocoaError(.fileReadCorruptFile)
         }
         project = try DrumProject.decode(data)
@@ -325,12 +377,25 @@ final class ProjectTransfer {
             report(error.localizedDescription, url: PatternManager.shared.directory)
         case .success(let url):
             let accessing = url.startAccessingSecurityScopedResource()
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            do {
-                pending = try DrumProject.decode(Data(contentsOf: url))
-                askReplace = true
-            } catch {
-                report(error.localizedDescription, url: url)
+            Task {
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let project = try await Task.detached(priority: .userInitiated) {
+                        let data = try InputValidation.readBoundedData(
+                            from: url,
+                            maxBytes: InputValidation.maxProjectFileBytes
+                        )
+                        return try DrumProject.decode(data)
+                    }.value
+                    await MainActor.run {
+                        self.pending = project
+                        self.askReplace = true
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.report(error.localizedDescription, url: url)
+                    }
+                }
             }
         }
     }

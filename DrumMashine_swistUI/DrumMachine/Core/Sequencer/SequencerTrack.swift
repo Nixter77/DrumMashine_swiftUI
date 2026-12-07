@@ -24,10 +24,17 @@ extension SequencerTrack {
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         soundPreset = try container.decodeIfPresent(SoundPreset.self, forKey: .soundPreset)
             ?? SoundPreset(id: UUID(), name: "Sound", filename: "", category: .percussion)
-        steps = try container.decodeIfPresent([SequencerStep].self, forKey: .steps) ?? []
+        let rawSteps = try container.decodeIfPresent([SequencerStep].self, forKey: .steps) ?? []
+        steps = Array(rawSteps.prefix(InputValidation.maxSteps))
         isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         isSolo = try container.decodeIfPresent(Bool.self, forKey: .isSolo) ?? false
-        volume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
-        pan = try container.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
+        volume = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0,
+            0.0, 1.0, default: 1.0
+        )
+        pan = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0,
+            -1.0, 1.0, default: 0.0
+        )
     }
 }

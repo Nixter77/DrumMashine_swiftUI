@@ -314,10 +314,8 @@ struct SoundLibraryView: View {
         }
         .frame(maxHeight: .infinity)
         .dropDestination(for: URL.self) { urls, _ in
-            guard page == .user, let url = urls.first else { return false }
-            Task { @MainActor in
-                SampleImporter.storeInLibrary(url, voice: .perc)
-            }
+            guard page == .user, let url = urls.first, url.isFileURL else { return false }
+            SampleImporter.storeInLibrary(url, voice: .perc)
             return true
         }
     }
@@ -439,7 +437,7 @@ struct SoundLibraryView: View {
                         Text("ASSIGN")
                             .font(.system(.caption, design: .monospaced).weight(.bold))
                     }
-                    .foregroundColor(.black)
+                    .foregroundColor(AppTheme.onAccent)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .background(
@@ -647,12 +645,12 @@ struct SoundLibraryView: View {
 
     private func voiceColor(_ voice: SoundPreset.VoiceKind) -> Color {
         switch voice {
-        case .kick: return Color(hex: "FF6B35")
-        case .snare: return Color(hex: "FFD60A")
-        case .closedHat, .openHat: return Color(hex: "30D158")
+        case .kick: return AppTheme.accent
+        case .snare: return AppTheme.warningText
+        case .closedHat, .openHat: return AppTheme.effectGreen
         case .clap, .perc: return AppTheme.accent
-        case .tom: return Color(hex: "0A84FF")
-        case .ride, .crash: return Color(hex: "BF5AF2")
+        case .tom: return AppTheme.accentSecondary
+        case .ride, .crash: return AppTheme.effectPurple
         case .fx: return AppTheme.accentSecondary
         }
     }
@@ -723,11 +721,11 @@ struct SoundPresetCell: View {
     
     private var catColor: Color {
         switch preset.category {
-        case .kick:        return Color(hex: "FF6B35")
-        case .snare:       return Color(hex: "FFD60A")
-        case .hihat:       return Color(hex: "30D158")
+        case .kick:        return AppTheme.accent
+        case .snare:       return AppTheme.warningText
+        case .hihat:       return AppTheme.effectGreen
         case .percussion:  return AppTheme.accent
-        case .cymbals:     return Color(hex: "BF5AF2")
+        case .cymbals:     return AppTheme.effectPurple
         case .fx:          return AppTheme.accentSecondary
         }
     }
@@ -809,22 +807,21 @@ struct DecayBar: View {
     }
     
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(AppTheme.hairline.opacity(0.06))
-                    .frame(height: 3)
-                
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(
-                        LinearGradient(
-                            colors: [color, color.opacity(0.3)],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(AppTheme.hairline.opacity(0.06))
+                .frame(height: 3)
+
+            RoundedRectangle(cornerRadius: 2)
+                .fill(
+                    LinearGradient(
+                        colors: [color, color.opacity(0.3)],
+                        startPoint: .leading,
+                        endPoint: .trailing
                     )
-                    .frame(width: geo.size.width * fraction, height: 3)
-            }
+                )
+                .frame(height: 3)
+                .scaleEffect(x: fraction, y: 1, anchor: .leading)
         }
         .frame(height: 3)
     }

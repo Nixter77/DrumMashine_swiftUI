@@ -258,6 +258,23 @@ nonisolated private final class Mixer: @unchecked Sendable {
 
     deinit {
         drainRetired()
+        // Drain unconsumed control commands so queued buffers and LayerBank retains never leak on teardown.
+        while let pending = controlRing.peek() {
+            controlRing.pop()
+            switch pending.kind {
+            case .swap:
+                if let ptr = pending.samplePtr, pending.sampleCount > 0 {
+                    ptr.deinitialize(count: Int(pending.sampleCount))
+                    ptr.deallocate()
+                }
+            case .swapLayers:
+                if pending.bankToken != 0, let raw = UnsafeRawPointer(bitPattern: pending.bankToken) {
+                    Unmanaged<LayerBank>.fromOpaque(raw).release()
+                }
+            default:
+                break
+            }
+        }
         // deinit runs off the audio thread once the node is gone: free anything still parked.
         for index in 0..<backlogCount {
             freeRetired(backlog[index])
@@ -265,12 +282,7 @@ nonisolated private final class Mixer: @unchecked Sendable {
         backlog.deinitialize(count: Self.backlogCapacity)
         backlog.deallocate()
         releaseBanksStillHeld()
-        for slot in 0..<Self.slotCount {
-            if slotLayer[slot].token == 0, let ptr = slotPtr[slot] {
-                ptr.deinitialize(count: slotCount[slot])
-                ptr.deallocate()
-            }
-        }
+        releaseSampleBuffersStillHeld()
         slotLayer.deinitialize(count: Self.slotCount)
         slotLayer.deallocate()
         rrCursor.deinitialize(count: Self.slotCount * 8)
@@ -317,12 +329,15 @@ nonisolated private final class Mixer: @unchecked Sendable {
         generation: Int?, articulation: Int = 0, ring: CommandRing
     ) {
         guard track >= 0, track < Self.slotCount else { return }
+        let safeVel = InputValidation.clampFinite(velocity, 0, 2, default: 0)
+        let safeChoke = chokeGroup < 0 ? -1 : min(4, chokeGroup)
+        let safeArt = min(InputValidation.maxArticulations - 1, max(0, articulation))
         enqueue(ring, Command(
-            kind: .trigger, track: Int32(track), velocity: velocity,
+            kind: .trigger, track: Int32(track), velocity: safeVel,
             gain: 0, pan: 0, atSample: atSample, fadeFrames: 0,
-            sampleCount: 0, samplePtr: nil, chokeGroup: Int32(chokeGroup),
-            generation: Int32(generation ?? 0), checkGeneration: generation != nil,
-            articulation: Int32(articulation)
+            sampleCount: 0, samplePtr: nil, chokeGroup: Int32(safeChoke),
+            generation: Int32(truncatingIfNeeded: generation ?? 0), checkGeneration: generation != nil,
+            articulation: Int32(safeArt)
         ))
     }
 
@@ -332,9 +347,11 @@ nonisolated private final class Mixer: @unchecked Sendable {
 
     func setTrackGain(track: Int, gain: Float, pan: Float, ring: CommandRing) {
         guard track >= 0, track < Self.trackCount else { return }
+        let safeGain = InputValidation.clampFinite(gain, 0, 2, default: 1)
+        let safePan = InputValidation.clampFinite(pan, -1, 1, default: 0)
         enqueue(ring, Command(
             kind: .setGain, track: Int32(track), velocity: 0,
-            gain: gain, pan: pan, atSample: 0, fadeFrames: 0,
+            gain: safeGain, pan: safePan, atSample: 0, fadeFrames: 0,
             sampleCount: 0, samplePtr: nil, chokeGroup: -1
         ))
     }
@@ -345,21 +362,28 @@ nonisolated private final class Mixer: @unchecked Sendable {
         let ptr = UnsafeMutablePointer<Float>.allocate(capacity: samples.count)
         let dest = UnsafeMutableBufferPointer(start: ptr, count: samples.count)
         _ = dest.initialize(from: samples)
-        enqueue(controlRing, Command(
+        let command = Command(
             kind: .swap, track: Int32(track), velocity: 0, gain: 0, pan: 0,
             atSample: 0, fadeFrames: 0, sampleCount: Int32(samples.count),
             samplePtr: ptr, chokeGroup: -1
-        ))
+        )
+        if !controlRing.push(command) {
+            ptr.deinitialize(count: samples.count)
+            ptr.deallocate()
+            _ = lateCounter.wrappingAdd(1, ordering: .relaxed)
+        }
     }
 
     func swapLayers(track: Int, bank: LayerBank) {
         guard track >= 0, track < Self.slotCount else { return }
+        drainRetired()
         let retained = Unmanaged.passRetained(bank)
         let token = UInt(bitPattern: retained.toOpaque())
         let command = Command(
             kind: .swapLayers, track: Int32(track), velocity: 0, gain: 0, pan: 0,
             atSample: 0, fadeFrames: 0, sampleCount: 0, samplePtr: nil, chokeGroup: -1,
-            bankToken: token
+            bankToken: token,
+            slotLayer: bank.slotLayer(token: token)
         )
         if !controlRing.push(command) {
             retained.release()
@@ -382,13 +406,21 @@ nonisolated private final class Mixer: @unchecked Sendable {
     }
 
     func render(frameCount: Int, audioBufferList: UnsafeMutablePointer<AudioBufferList>) {
+        guard frameCount > 0 else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
         guard buffers.count >= 2,
               let leftRaw = buffers[0].mData,
               let rightRaw = buffers[1].mData else { return }
+        let strideBytes = MemoryLayout<Float>.stride
+        let safeFrames = min(
+            frameCount,
+            Int(buffers[0].mDataByteSize) / strideBytes,
+            Int(buffers[1].mDataByteSize) / strideBytes
+        )
+        guard safeFrames > 0 else { return }
         let left = leftRaw.assumingMemoryBound(to: Float.self)
         let right = rightRaw.assumingMemoryBound(to: Float.self)
-        for index in 0..<frameCount {
+        for index in 0..<safeFrames {
             left[index] = 0
             right[index] = 0
         }
@@ -408,7 +440,7 @@ nonisolated private final class Mixer: @unchecked Sendable {
         sidechain = SidechainParams(packed: word)
         var panPlanned = false
         var segmentStart = 0
-        while segmentStart < frameCount {
+        while segmentStart < safeFrames {
             // Segment boundary: apply everything due on this frame, control lane first.
             let absolute = blockStart + Int64(segmentStart)
             drain(controlRing, absolute: absolute, blockStart: blockStart)
@@ -416,15 +448,15 @@ nonisolated private final class Mixer: @unchecked Sendable {
             drain(midiRing, absolute: absolute, blockStart: blockStart)
             if !panPlanned {
                 // After frame 0's commands, so a setGain at the block start ramps this block.
-                planPan(frameCount: frameCount)
+                planPan(frameCount: safeFrames)
                 panPlanned = true
             }
             // No command can become due before the next boundary, so the hot loop skips drain.
             // Same-sample order is control, then sequencer, then midi.
             let segmentEnd = min(
-                nextDueFrame(controlRing, after: segmentStart, blockStart: blockStart, frameCount: frameCount),
-                nextDueFrame(sequencerRing, after: segmentStart, blockStart: blockStart, frameCount: frameCount),
-                nextDueFrame(midiRing, after: segmentStart, blockStart: blockStart, frameCount: frameCount)
+                nextDueFrame(controlRing, after: segmentStart, blockStart: blockStart, frameCount: safeFrames),
+                nextDueFrame(sequencerRing, after: segmentStart, blockStart: blockStart, frameCount: safeFrames),
+                nextDueFrame(midiRing, after: segmentStart, blockStart: blockStart, frameCount: safeFrames)
             )
             let activeCount = buildActiveSlots()
             if activeCount == 0 && sidechainEnvelope.isIdle && gainSettled {
@@ -441,11 +473,20 @@ nonisolated private final class Mixer: @unchecked Sendable {
             }
             segmentStart = segmentEnd
         }
-        let held = Float(bitPattern: peakBits.load(ordering: .relaxed))
-        if blockPeak > held {
-            peakBits.store(blockPeak.bitPattern, ordering: .releasing)
+        if blockPeak.isFinite && blockPeak > 0 {
+            var expected = peakBits.load(ordering: .relaxed)
+            while blockPeak > Float(bitPattern: expected) {
+                let (exchanged, current) = peakBits.weakCompareExchange(
+                    expected: expected,
+                    desired: blockPeak.bitPattern,
+                    successOrdering: .releasing,
+                    failureOrdering: .relaxed
+                )
+                if exchanged { break }
+                expected = current
+            }
         }
-        frameClock.store(blockStart + Int64(frameCount), ordering: .releasing)
+        frameClock.store(blockStart + Int64(safeFrames), ordering: .releasing)
         activeCounter.store(countActive(), ordering: .releasing)
     }
 
@@ -510,12 +551,14 @@ nonisolated private final class Mixer: @unchecked Sendable {
             let old = slotPtr[track]
             let oldCount = slotCount[track]
             let oldToken = slotLayer[track].token
-            guard command.bankToken != 0,
-                  let raw = UnsafeRawPointer(bitPattern: command.bankToken) else { return }
-            let bank = Unmanaged<LayerBank>.fromOpaque(raw).takeUnretainedValue()
+            guard command.bankToken != 0 else { return }
+            // Keep strictly one active retain per distinct bankToken inside the mixer.
+            if bankReferenced(command.bankToken) {
+                retireBank(command.bankToken)
+            }
             slotPtr[track] = nil
             slotCount[track] = 0
-            slotLayer[track] = bank.slotLayer(token: command.bankToken)
+            slotLayer[track] = command.slotLayer
             let row = track * 8
             for index in 0..<8 { rrCursor[row + index] = 0 }
             if let old, oldCount > 0, !stillUsed(old) {
@@ -767,32 +810,42 @@ nonisolated private final class Mixer: @unchecked Sendable {
             let index = activeSlots[slotIdx]
             if voices[index].tailRemaining > 0, let ptr = voices[index].tailPtr {
                 let scale = Float(voices[index].tailRemaining) / Float(max(voices[index].tailLength, 1))
-                if voices[index].tailLayerBPtr == nil && voices[index].tailUseCurve == 0 {
+                if voices[index].tailLayerBPtr == nil && voices[index].tailUseCurve == 0 && voices[index].tailBankToken == 0 {
                     if voices[index].tailIndex < voices[index].tailCount {
                         let sample = ptr[voices[index].tailIndex] * voices[index].tailVelocity * scale
                         add(sample, track: Int(voices[index].tailTrack), frame: frame, left: left, right: right)
                         voices[index].tailIndex += 1
                         voices[index].tailRemaining -= 1
-                        if voices[index].tailRemaining == 0 {
-                            retireIfOrphan(voices[index].tailPtr, count: voices[index].tailCount, track: voices[index].tailTrack)
-                            voices[index].tailPtr = nil
-                        }
+                    } else {
+                        voices[index].tailRemaining = 0
+                    }
+                    if voices[index].tailRemaining == 0 {
+                        let tailPtr = voices[index].tailPtr
+                        let tailCount = voices[index].tailCount
+                        let tailTrack = voices[index].tailTrack
+                        voices[index].tailPtr = nil
+                        retireIfOrphan(tailPtr, count: tailCount, track: tailTrack)
                     }
                 } else {
                     var sample: Float = 0
-                    if voices[index].tailIndex < voices[index].tailBufferCount {
-                        sample = ptr[voices[index].tailIndex] * voices[index].tailGainA
-                        if voices[index].tailUseCurve == 0 { sample *= voices[index].tailVelocity }
+                    let inA = voices[index].tailIndex < voices[index].tailBufferCount
+                    let inB = voices[index].tailLayerBPtr != nil && voices[index].tailIndex < voices[index].tailLayerBCount
+                    if inA || inB {
+                        if inA {
+                            sample = ptr[voices[index].tailIndex] * voices[index].tailGainA
+                            if voices[index].tailUseCurve == 0 { sample *= voices[index].tailVelocity }
+                        }
+                        if inB, let bPtr = voices[index].tailLayerBPtr {
+                            var extra = bPtr[voices[index].tailIndex] * voices[index].tailGainB
+                            if voices[index].tailUseCurve == 0 { extra *= voices[index].tailVelocity }
+                            sample += extra
+                        }
+                        add(sample * scale, track: Int(voices[index].tailTrack), frame: frame, left: left, right: right)
+                        voices[index].tailIndex += 1
+                        voices[index].tailRemaining -= 1
+                    } else {
+                        voices[index].tailRemaining = 0
                     }
-                    if let bPtr = voices[index].tailLayerBPtr,
-                       voices[index].tailIndex < voices[index].tailLayerBCount {
-                        var extra = bPtr[voices[index].tailIndex] * voices[index].tailGainB
-                        if voices[index].tailUseCurve == 0 { extra *= voices[index].tailVelocity }
-                        sample += extra
-                    }
-                    add(sample * scale, track: Int(voices[index].tailTrack), frame: frame, left: left, right: right)
-                    voices[index].tailIndex += 1
-                    voices[index].tailRemaining -= 1
                     if voices[index].tailRemaining == 0 {
                         let token = voices[index].tailBankToken
                         let tailPtr = voices[index].tailPtr
@@ -1003,6 +1056,41 @@ nonisolated private final class Mixer: @unchecked Sendable {
         seen.deallocate()
     }
 
+    /// Engine teardown only: frees unique non-bank sample pointers across slots and orphan voices/tails.
+    private func releaseSampleBuffersStillHeld() {
+        let capacity = Self.voiceCount * 2 + Self.slotCount
+        let seen = UnsafeMutablePointer<UInt>.allocate(capacity: capacity)
+        seen.initialize(repeating: 0, count: capacity)
+        var count = 0
+        func once(_ ptr: UnsafeMutablePointer<Float>?, length: Int) {
+            guard let ptr, length > 0 else { return }
+            let addr = UInt(bitPattern: ptr)
+            for index in 0..<count where seen[index] == addr { return }
+            if count < capacity {
+                seen[count] = addr
+                count += 1
+            }
+            ptr.deinitialize(count: length)
+            ptr.deallocate()
+        }
+        for slot in 0..<Self.slotCount where slotLayer[slot].token == 0 {
+            once(slotPtr[slot], length: slotCount[slot])
+            slotPtr[slot] = nil
+        }
+        for index in 0..<Self.voiceCount {
+            if voices[index].bankToken == 0 {
+                once(voices[index].samplePtr, length: voices[index].sampleCount)
+            }
+            if voices[index].tailBankToken == 0 {
+                once(voices[index].tailPtr, length: voices[index].tailCount)
+            }
+            voices[index].samplePtr = nil
+            voices[index].tailPtr = nil
+        }
+        seen.deinitialize(count: capacity)
+        seen.deallocate()
+    }
+
     private func stillUsed(_ ptr: UnsafeMutablePointer<Float>) -> Bool {
         for index in 0..<Self.voiceCount {
             if voices[index].samplePtr == ptr || voices[index].tailPtr == ptr { return true }
@@ -1172,6 +1260,7 @@ nonisolated struct Command {
     var checkGeneration: Bool = false
     var articulation: Int32 = 0
     var bankToken: UInt = 0
+    var slotLayer: SlotLayer = SlotLayer()
 }
 
 nonisolated private struct Retired {

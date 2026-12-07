@@ -241,14 +241,40 @@ extension SoundPreset {
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Sound"
         filename = try container.decodeIfPresent(String.self, forKey: .filename) ?? ""
         category = try container.decodeIfPresent(SoundCategory.self, forKey: .category) ?? .percussion
-        volume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
-        pan = try container.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
-        pitch = try container.decodeIfPresent(Float.self, forKey: .pitch) ?? 0.0
-        attack = try container.decodeIfPresent(Float.self, forKey: .attack) ?? 0.0
-        decay = try container.decodeIfPresent(Float.self, forKey: .decay) ?? 0.1
-        sustain = try container.decodeIfPresent(Float.self, forKey: .sustain) ?? 1.0
-        release = try container.decodeIfPresent(Float.self, forKey: .release) ?? 0.1
-        chokeGroup = try container.decodeIfPresent(Int.self, forKey: .chokeGroup)
+        volume = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0,
+            0, 32.0, default: 1.0
+        )
+        pan = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0,
+            -1.0, 1.0, default: 0.0
+        )
+        pitch = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .pitch) ?? 0.0,
+            -48.0, 48.0, default: 0.0
+        )
+        attack = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .attack) ?? 0.0,
+            0.0, 10.0, default: 0.0
+        )
+        decay = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .decay) ?? 0.1,
+            0.0, 10.0, default: 0.1
+        )
+        sustain = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .sustain) ?? 1.0,
+            0.0, 1.0, default: 1.0
+        )
+        release = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .release) ?? 0.1,
+            0.0, 10.0, default: 0.1
+        )
+        if let rawChoke = try container.decodeIfPresent(Int.self, forKey: .chokeGroup),
+           (1...4).contains(rawChoke) {
+            chokeGroup = rawChoke
+        } else {
+            chokeGroup = nil
+        }
         if let raw = try container.decodeIfPresent(String.self, forKey: .origin) {
             origin = Origin(rawValue: raw) ?? .factory
         } else {
@@ -261,15 +287,38 @@ extension SoundPreset {
             voice = nil
         }
         synth = try container.decodeIfPresent(SynthParams.self, forKey: .synth)
-        source = try container.decodeIfPresent(SoundSource.self, forKey: .source) ?? .synth
+        let decodedSource = try container.decodeIfPresent(SoundSource.self, forKey: .source) ?? .synth
+        switch decodedSource {
+        case .sample(let fileName, let originalName):
+            if let safe = InputValidation.safeSampleFileName(fileName) {
+                source = .sample(fileName: safe, originalName: originalName)
+            } else {
+                source = .sample(fileName: "", originalName: originalName)
+            }
+        case .bundled(let fileName):
+            if let safe = InputValidation.safeSampleFileName(fileName) {
+                source = .bundled(fileName: safe)
+            } else {
+                source = .synth
+            }
+        case .synth:
+            source = .synth
+        }
         if let raw = try container.decodeIfPresent(String.self, forKey: .style) {
             style = FactoryStyle(rawValue: raw)
         } else {
             style = nil
         }
-        toneFilter = try container.decodeIfPresent(Float.self, forKey: .toneFilter)
+        toneFilter = InputValidation.clampOptionalFinite(
+            try container.decodeIfPresent(Float.self, forKey: .toneFilter),
+            -1.0, 1.0
+        )
         dynamics = try container.decodeIfPresent(Dynamics.self, forKey: .dynamics)
-        articulations = try container.decodeIfPresent([ArticulationSpec].self, forKey: .articulations)
+        if let rawArticulations = try container.decodeIfPresent([ArticulationSpec].self, forKey: .articulations) {
+            articulations = Array(rawArticulations.prefix(InputValidation.maxArticulations))
+        } else {
+            articulations = nil
+        }
         mic = try container.decodeIfPresent(MicMix.self, forKey: .mic)
     }
 

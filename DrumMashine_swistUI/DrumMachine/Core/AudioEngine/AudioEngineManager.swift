@@ -125,11 +125,12 @@ class AudioEngineManager {
     private let reverbNode = AVAudioUnitReverb()
     private let delayNode = AVAudioUnitDelay()
     private let distortionNode = AVAudioUnitDistortion()
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 3)
+    private let eqNode = AVAudioUnitEQ(numberOfBands: 4)
     private let limiterNode = MasterLimiter.makeNode()
     private let compressorNode = BusCompressor.makeNode()
-    /// Last settings written to the compressor; unchanged settings are not re-sent.
+    /// Last settings written to each AU; unchanged sections are not re-sent on unrelated knob drags.
     private var appliedCompressor: EffectsChain.CompressorSettings?
+    private var appliedEffects: EffectsChain?
     /// Skips reloading the reverb algorithm on every mix change. Nil forces a load.
     private var loadedReverbRoom: EffectsChain.ReverbRoom?
     
@@ -168,6 +169,7 @@ class AudioEngineManager {
     var limiterEnabled = true {
         didSet {
             limiterNode.bypass = !limiterEnabled
+            latencyCache = nil
             guard !suppressSessionSave else { return }
             SessionStore.noteAudio()
         }
@@ -332,6 +334,7 @@ class AudioEngineManager {
         distortionNode.loadFactoryPreset(.multiDistortedCubed)
         loadedReverbRoom = nil
         appliedCompressor = nil
+        appliedEffects = nil
         updateEffects()
 
         let started = await startEngineRetrying(epoch: epoch)
@@ -558,6 +561,10 @@ class AudioEngineManager {
         }
         self.connectedOrder = order
         routingRewireCount += 1
+        // Flush wet delay/reverb buffers across topology changes so old tails do not burst out.
+        delayNode.auAudioUnit.reset()
+        reverbNode.auAudioUnit.reset()
+        latencyCache = nil
         if wasRunning {
             do { try engine.start() } catch { errorMessage = "Audio restart after re-routing failed: \(error.localizedDescription)" }
             deviceChangeResume?(voiceEngine, outputSampleRate, transport.step, transport.wasPlaying)
@@ -574,10 +581,10 @@ class AudioEngineManager {
         disconnectOutputIfNeeded(limiterNode)
     }
 
-    /// Low shelf 120 Hz, parametric 1 kHz, high shelf 8 kHz. Gains stay on the model.
+    /// Low shelf 120 Hz, parametric 1 kHz, high shelf 8 kHz, plus 24 Hz sub-rumble / DC high-pass.
     private func configureEQBands() {
         let bands = eqNode.bands
-        guard bands.count == 3 else { return }
+        guard bands.count >= 3 else { return }
         bands[0].filterType = .lowShelf
         bands[0].frequency = 120
         bands[0].bypass = false
@@ -588,6 +595,11 @@ class AudioEngineManager {
         bands[2].filterType = .highShelf
         bands[2].frequency = 8_000
         bands[2].bypass = false
+        if bands.count >= 4 {
+            bands[3].filterType = .highPass
+            bands[3].frequency = 24
+            bands[3].bypass = false
+        }
     }
 
     private func applyReverbRoom(_ room: EffectsChain.ReverbRoom) {
@@ -648,7 +660,14 @@ class AudioEngineManager {
            now &- cached.at < Self.latencyCacheNanoseconds {
             return cached.frames
         }
-        let frames = Self.latencyFrames(engine.outputNode.presentationLatency, sampleRate: outputSampleRate)
+        var totalSeconds = engine.outputNode.presentationLatency
+        if limiterEnabled { totalSeconds += max(0, limiterNode.auAudioUnit.latency) }
+        if effectsChain.compressor.isOn { totalSeconds += max(0, compressorNode.auAudioUnit.latency) }
+        if effectsChain.eq.isOn { totalSeconds += max(0, eqNode.auAudioUnit.latency) }
+        if effectsChain.distortion.isOn { totalSeconds += max(0, distortionNode.auAudioUnit.latency) }
+        if effectsChain.delay.isOn { totalSeconds += max(0, delayNode.auAudioUnit.latency) }
+        if effectsChain.reverb.isOn { totalSeconds += max(0, reverbNode.auAudioUnit.latency) }
+        let frames = Self.latencyFrames(totalSeconds, sampleRate: outputSampleRate)
         latencyCache = (frames, outputSampleRate, now)
         return frames
     }
@@ -666,8 +685,10 @@ class AudioEngineManager {
 
     /// Output-device rate. Falls back only when the device has not reported one yet.
     private func hardwareSampleRate() -> Double {
-        let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-        if rate.isFinite, rate > 0 { return rate }
+        let outRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        if outRate.isFinite, outRate > 0 { return outRate }
+        let inRate = engine.outputNode.inputFormat(forBus: 0).sampleRate
+        if inRate.isFinite, inRate > 0 { return inRate }
         return 48_000
     }
     
@@ -705,7 +726,7 @@ class AudioEngineManager {
         let presets = trackPresets
         let sampleRoot = self.sampleRoot
         Task.detached(priority: .userInitiated) {
-            await withTaskGroup(of: (Int, UUID, String, [Float]).self) { group in
+            await withTaskGroup(of: (Int, SoundPreset, [Float]).self) { group in
                 for index in presets.indices {
                     guard let preset = presets[index] else { continue }
                     group.addTask {
@@ -714,21 +735,32 @@ class AudioEngineManager {
                             sampleRate: sampleRate,
                             sampleRoot: sampleRoot
                         )
-                        return (index, preset.id, preset.name, samples)
+                        return (index, preset, samples)
                     }
                 }
-                for await (index, presetID, name, samples) in group {
+                for await (index, preset, samples) in group {
                     await MainActor.run {
                         let manager = AudioEngineManager.shared
                         guard epoch == manager.sampleInstallEpoch else { return }
                         guard abs(manager.outputSampleRate - sampleRate) < 0.5 else { return }
-                        guard manager.trackPresets[index]?.id == presetID else { return }
+                        guard manager.trackPresets[index]?.id == preset.id else { return }
                         manager.installGeneratedBuffer(
                             samples,
                             index: index,
-                            name: name,
+                            name: preset.name,
                             sampleRate: sampleRate
                         )
+                        if preset.dynamics != nil {
+                            let ticket = manager.trackLoadTicket[index]
+                            manager.trackLoadTickets.set(index, ticket)
+                            manager.scheduleLayerBank(
+                                preset,
+                                track: index,
+                                sampleRate: sampleRate,
+                                epoch: epoch,
+                                ticket: ticket
+                            )
+                        }
                     }
                 }
             }
@@ -803,11 +835,22 @@ class AudioEngineManager {
         guard epoch == sampleInstallEpoch else { return }
         guard abs(outputSampleRate - sampleRate) < 0.5 else { return }
         for index in 0..<8 {
-            if trackPresets[index]?.id != presetIDs[index] { continue }
+            guard let preset = trackPresets[index], preset.id == presetIDs[index] else { continue }
             swapVoiceSample(track: index, samples: buffers[index])
             AppLog.audio("✅ Regenerated [\(index)] \(names[index]): \(buffers[index].count) frames at \(sampleRate) Hz")
             loadedTracks.insert(index)
             loadingProgress = Double(loadedTracks.count) / 8.0
+            if preset.dynamics != nil {
+                let ticket = trackLoadTicket[index]
+                trackLoadTickets.set(index, ticket)
+                scheduleLayerBank(
+                    preset,
+                    track: index,
+                    sampleRate: sampleRate,
+                    epoch: epoch,
+                    ticket: ticket
+                )
+            }
         }
         if let preview {
             let previewSamples = await Task.detached(priority: .userInitiated) {
@@ -816,6 +859,15 @@ class AudioEngineManager {
             guard epoch == sampleInstallEpoch else { return }
             if previewPreset?.id == preview.id {
                 swapVoiceSample(track: VoiceEngine.previewTrack, samples: previewSamples)
+                if preview.dynamics != nil {
+                    scheduleLayerBank(
+                        preview,
+                        track: VoiceEngine.previewTrack,
+                        sampleRate: sampleRate,
+                        epoch: previewLoadEpoch,
+                        ticket: nil
+                    )
+                }
             }
         }
         let elapsed = Date().timeIntervalSince(started)
@@ -858,40 +910,71 @@ class AudioEngineManager {
 
     func updateEffects() {
         let chain = effectsChain
-        voiceEngine?.setSidechain(chain.sidechain)
+        let prev = appliedEffects
+        if prev?.sidechain != chain.sidechain {
+            voiceEngine?.setSidechain(chain.sidechain)
+        }
         applyRoutingIfNeeded()
 
-        applyReverbRoom(chain.reverb.room)
-        reverbNode.bypass = !chain.reverb.isOn
-        reverbNode.wetDryMix = EffectMapping.reverbMix(chain.reverb.wetDryMix)
+        var bypassChanged = false
 
-        eqNode.bypass = !chain.eq.isOn
-        let bands = eqNode.bands
-        if bands.count == 3 {
-            bands[0].gain = EffectMapping.eqGain(chain.eq.low)
-            bands[1].gain = EffectMapping.eqGain(chain.eq.mid)
-            bands[2].gain = EffectMapping.eqGain(chain.eq.high)
+        if prev?.reverb != chain.reverb {
+            let turningOn = (prev?.reverb.isOn == false) && chain.reverb.isOn
+            if prev?.reverb.isOn != chain.reverb.isOn { bypassChanged = true }
+            applyReverbRoom(chain.reverb.room)
+            if turningOn { reverbNode.auAudioUnit.reset() }
+            reverbNode.bypass = !chain.reverb.isOn
+            reverbNode.wetDryMix = EffectMapping.reverbMix(chain.reverb.wetDryMix)
         }
 
-        delayNode.bypass = !chain.delay.isOn
-        delayNode.wetDryMix = EffectMapping.delayMix(chain.delay.wetDryMix)
-        // Re-writing an unchanged delayTime still resets AVAudioUnitDelay's line (click).
-        if Self.delayTimeChanged(from: delayNode.delayTime, to: chain.delay.delayTime) {
-            delayNode.delayTime = chain.delay.delayTime
+        if prev?.eq != chain.eq {
+            if prev?.eq.isOn != chain.eq.isOn { bypassChanged = true }
+            eqNode.bypass = !chain.eq.isOn
+            let bands = eqNode.bands
+            if bands.count >= 3 {
+                bands[0].gain = EffectMapping.eqGain(chain.eq.low)
+                bands[1].gain = EffectMapping.eqGain(chain.eq.mid)
+                bands[2].gain = EffectMapping.eqGain(chain.eq.high)
+            }
         }
-        delayNode.feedback = EffectMapping.delayFeedback(chain.delay.feedback)
-        delayNode.lowPassCutoff = chain.delay.lowPassCutoff
 
-        distortionNode.bypass = !chain.distortion.isOn
-        distortionNode.wetDryMix = EffectMapping.distortionMix(chain.distortion.wetDryMix)
-        distortionNode.preGain = EffectMapping.distortionPreGain(chain.distortion.preGain)
+        if prev?.delay != chain.delay {
+            let turningOn = (prev?.delay.isOn == false) && chain.delay.isOn
+            if prev?.delay.isOn != chain.delay.isOn { bypassChanged = true }
+            if turningOn { delayNode.auAudioUnit.reset() }
+            delayNode.bypass = !chain.delay.isOn
+            delayNode.wetDryMix = EffectMapping.delayMix(chain.delay.wetDryMix)
+            let safeDelayTime = InputValidation.clampFinite(chain.delay.delayTime, 0.001, 2.0, default: 0.25)
+            // Re-writing an unchanged delayTime still resets AVAudioUnitDelay's line (click).
+            if Self.delayTimeChanged(from: delayNode.delayTime, to: safeDelayTime) {
+                delayNode.delayTime = safeDelayTime
+            }
+            delayNode.feedback = EffectMapping.delayFeedback(chain.delay.feedback)
+            delayNode.lowPassCutoff = InputValidation.clampFinite(chain.delay.lowPassCutoff, 10, 20_000, default: 15_000)
+        }
 
-        compressorNode.bypass = !chain.compressor.isOn
+        if prev?.distortion != chain.distortion {
+            if prev?.distortion.isOn != chain.distortion.isOn { bypassChanged = true }
+            distortionNode.bypass = !chain.distortion.isOn
+            distortionNode.wetDryMix = EffectMapping.distortionMix(chain.distortion.wetDryMix)
+            distortionNode.preGain = EffectMapping.distortionPreGain(chain.distortion.preGain)
+        }
+
+        if prev?.compressor.isOn != chain.compressor.isOn {
+            bypassChanged = true
+            compressorNode.bypass = !chain.compressor.isOn
+        }
         if chain.compressor != appliedCompressor {
             BusCompressor.apply(chain.compressor, to: compressorNode)
             appliedCompressor = chain.compressor
         }
-        guard !suppressSessionSave else { return }
+
+        if bypassChanged {
+            latencyCache = nil
+        }
+        let changed = (prev != chain)
+        appliedEffects = chain
+        guard changed, !suppressSessionSave else { return }
         SessionStore.noteAudio()
     }
     
@@ -910,14 +993,18 @@ class AudioEngineManager {
     // MARK: - Per-Track Volume & Pan
     func setTrackVolume(_ volume: Float, trackIndex: Int) {
         guard trackIndex >= 0, trackIndex < trackVolumes.count else { return }
-        trackVolumes[trackIndex] = max(0, min(1, volume))
-        voiceEngine.setTrackGain(track: trackIndex, gain: trackVolumes[trackIndex], pan: trackPans[trackIndex])
+        let clamped = InputValidation.clampFinite(volume, 0, 1, default: trackVolumes[trackIndex])
+        guard clamped != trackVolumes[trackIndex] else { return }
+        trackVolumes[trackIndex] = clamped
+        voiceEngine.setTrackGain(track: trackIndex, gain: clamped, pan: trackPans[trackIndex])
     }
     
     func setTrackPan(_ pan: Float, trackIndex: Int) {
         guard trackIndex >= 0, trackIndex < trackPans.count else { return }
-        trackPans[trackIndex] = max(-1, min(1, pan))
-        voiceEngine.setTrackGain(track: trackIndex, gain: trackVolumes[trackIndex], pan: trackPans[trackIndex])
+        let clamped = InputValidation.clampFinite(pan, -1, 1, default: trackPans[trackIndex])
+        guard clamped != trackPans[trackIndex] else { return }
+        trackPans[trackIndex] = clamped
+        voiceEngine.setTrackGain(track: trackIndex, gain: trackVolumes[trackIndex], pan: clamped)
     }
     
     // MARK: - Sound Library Preview (plays sound without assigning to a track)
@@ -1030,7 +1117,9 @@ class AudioEngineManager {
         guard preset.dynamics != nil else { return }
         let sampleRoot = self.sampleRoot
         let presetID = preset.id
+        let tickets = self.trackLoadTickets
         Task.detached(priority: .utility) {
+            if let ticket, tickets.get(track) != ticket { return }
             let bank = DrumSynthesizer.layerBank(for: preset, sampleRate: sampleRate, sampleRoot: sampleRoot)
             await MainActor.run {
                 let manager = AudioEngineManager.shared
@@ -1065,6 +1154,17 @@ class AudioEngineManager {
 
     func consumePreLimiterPeak() -> Float {
         voiceEngine.consumePreLimiterPeak()
+    }
+
+    /// Combines voice-sum peak and post-FX output peak so Distortion/EQ/Compressor overload also lights CLIP.
+    func consumeClipPeak() -> Float {
+        let pre = voiceEngine.consumePreLimiterPeak()
+        let out = spectrumAnalyzer.consumeOutputPeak()
+        if !limiterEnabled {
+            return max(pre, out)
+        }
+        let normalizedPost = masterVolume > 0.05 ? (out / masterVolume) : 0
+        return max(pre, normalizedPost)
     }
 }
 
@@ -1126,10 +1226,10 @@ nonisolated enum AppLog {
     private static let sequencerLogger = Logger(subsystem: "Home.DrumMashine-swistUI", category: "sequencer")
 
     static func audio(_ message: String) {
-        audioLogger.info("\(message, privacy: .public)")
+        audioLogger.info("\(message)")
     }
 
     static func sequencer(_ message: String) {
-        sequencerLogger.info("\(message, privacy: .public)")
+        sequencerLogger.info("\(message)")
     }
 }

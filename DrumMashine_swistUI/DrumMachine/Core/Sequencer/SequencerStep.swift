@@ -17,9 +17,20 @@ extension SequencerStep {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         isActive = try container.decodeIfPresent(Bool.self, forKey: .isActive) ?? false
-        velocity = try container.decodeIfPresent(Float.self, forKey: .velocity) ?? 0.8
-        probability = try container.decodeIfPresent(Float.self, forKey: .probability) ?? 1.0
+        velocity = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .velocity) ?? 0.8,
+            0.0, 1.0, default: 0.8
+        )
+        probability = InputValidation.clampFinite(
+            try container.decodeIfPresent(Float.self, forKey: .probability) ?? 1.0,
+            0.0, 1.0, default: 1.0
+        )
         accent = try container.decodeIfPresent(Bool.self, forKey: .accent)
-        articulation = try container.decodeIfPresent(Int.self, forKey: .articulation)
+        if let rawArticulation = try container.decodeIfPresent(Int.self, forKey: .articulation),
+           (0..<InputValidation.maxArticulations).contains(rawArticulation) {
+            articulation = rawArticulation
+        } else {
+            articulation = nil
+        }
     }
 }

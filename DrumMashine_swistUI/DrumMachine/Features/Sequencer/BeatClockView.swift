@@ -2,10 +2,13 @@ import SwiftUI
 
 // MARK: - Beat Clock View (animated beat indicator above sequencer)
 struct BeatClockView: View {
-    var currentStep: Int
-    var isPlaying: Bool
+    var currentStep: Int = 0
+    var isPlaying: Bool = false
     var stepCount: StepCount
+    var sequencer: SequencerEngine? = nil
+    var showsLayoutForSnapshot: Bool = false
     var onSelectStepCount: ((StepCount) -> Void)? = nil
+    private let theme = ThemeStore.shared
     
     // 4 beats, each beat = 4 steps
     private var currentBeat: Int { currentStep / 4 }
@@ -13,15 +16,24 @@ struct BeatClockView: View {
     
     var body: some View {
         HStack(spacing: 0) {
-            // Beat indicators
-            HStack(spacing: 6) {
-                ForEach(0..<totalBeats, id: \.self) { beat in
-                    BeatDot(
-                        beat: beat,
-                        currentBeat: currentBeat,
-                        isPlaying: isPlaying,
-                        totalBeats: totalBeats
-                    )
+            // Beat indicators: live uses an AppKit/CoreGraphics layer view to avoid 60 Hz SwiftUI layout passes.
+            if let sequencer, !showsLayoutForSnapshot {
+                LiveBeatDotsView(
+                    sequencer: sequencer,
+                    totalBeats: totalBeats,
+                    themeStyle: theme.style
+                )
+                .frame(width: CGFloat(totalBeats) * 28 - 6, height: 22)
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(0..<totalBeats, id: \.self) { beat in
+                        BeatDot(
+                            beat: beat,
+                            currentBeat: currentBeat,
+                            isPlaying: isPlaying,
+                            totalBeats: totalBeats
+                        )
+                    }
                 }
             }
             
@@ -53,6 +65,8 @@ struct BeatClockView: View {
                             .contentShape(RoundedRectangle(cornerRadius: 4))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("\(sc.rawValue) steps")
+                    .accessibilityAddTraits(stepCount == sc ? .isSelected : [])
                 }
             }
         }
@@ -76,36 +90,29 @@ struct BeatDot: View {
         let colors: [Color] = [
             AppTheme.accent,
             AppTheme.accentSecondary,
-            Color(hex: "30D158"),
-            Color(hex: "BF5AF2")
+            AppTheme.accentSuccess,
+            AppTheme.effectPurple
         ]
         return colors[beat % colors.count]
     }
     
     var body: some View {
         ZStack {
-            // The old pulse ring was always opacity 0 (never visible) but ran a repeatForever
-            // animation on every beat. Keep its 22 pt footprint so the layout is unchanged.
-            if isActive {
-                Color.clear
-                    .frame(width: 22, height: 22)
-                    .scaleEffect(1.4)
-            }
-            
             Circle()
                 .fill(isActive ? beatColor : AppTheme.hairline.opacity(0.08))
-                .frame(width: 14, height: 14)
+                .frame(width: 15, height: 15)
                 .shadow(color: isActive ? beatColor.opacity(0.7) : .clear, radius: 6)
                 .overlay(
                     Circle()
-                        .stroke(isActive ? beatColor.opacity(0.5) : AppTheme.hairline.opacity(0.1), lineWidth: 1)
+                        .stroke(isActive ? beatColor.opacity(0.5) : AppTheme.hairline.opacity(0.12), lineWidth: 1)
                 )
             
             // Beat number
             Text("\(beat + 1)")
-                .font(.system(size: 7, weight: .bold, design: .monospaced))
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundColor(isActive ? .white : AppTheme.textTertiary)
         }
-        .animation(.spring(response: 0.15, dampingFraction: 0.6), value: isActive)
+        // Constant 22×22 frame so toggling active never shifts sibling beat dots.
+        .frame(width: 22, height: 22)
     }
 }

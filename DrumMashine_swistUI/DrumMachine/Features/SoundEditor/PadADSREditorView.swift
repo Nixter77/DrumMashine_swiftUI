@@ -49,7 +49,7 @@ struct PadADSREditorView: View {
                         set: { preset.attack = Float($0) }
                     ),
                     range: 0...0.5,
-                    color: Color(hex: "30D158"),
+                    color: AppTheme.effectGreen,
                     unit: "s"
                 )
                 
@@ -60,7 +60,7 @@ struct PadADSREditorView: View {
                         set: { preset.decay = Float($0) }
                     ),
                     range: 0...1.0,
-                    color: Color(hex: "FFD60A"),
+                    color: AppTheme.warningText,
                     unit: "s"
                 )
                 
@@ -71,7 +71,7 @@ struct PadADSREditorView: View {
                         set: { preset.sustain = Float($0) }
                     ),
                     range: 0...1.0,
-                    color: Color(hex: "0A84FF"),
+                    color: AppTheme.accentSecondary,
                     unit: "%",
                     displayMultiplier: 100
                 )
@@ -83,7 +83,7 @@ struct PadADSREditorView: View {
                         set: { preset.release = Float($0) }
                     ),
                     range: 0...2.0,
-                    color: Color(hex: "BF5AF2"),
+                    color: AppTheme.effectPurple,
                     unit: "s"
                 )
             }
@@ -142,7 +142,7 @@ struct PadADSREditorView: View {
             }
         }
         .padding(16)
-        .glassPanel()
+        .background(AppTheme.background)
     }
 
     private var isSynth: Bool { preset.source == .synth }
@@ -359,13 +359,13 @@ struct ADSRCurveView: View {
                 
                 // Labels
                 HStack {
-                    Text("A").font(.system(size: 8, design: .monospaced)).foregroundColor(Color(hex: "30D158"))
+                    Text("A").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(AppTheme.effectGreen)
                     Spacer()
-                    Text("D").font(.system(size: 8, design: .monospaced)).foregroundColor(Color(hex: "FFD60A"))
+                    Text("D").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(AppTheme.warningText)
                     Spacer()
-                    Text("S").font(.system(size: 8, design: .monospaced)).foregroundColor(Color(hex: "0A84FF"))
+                    Text("S").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(AppTheme.accentSecondary)
                     Spacer()
-                    Text("R").font(.system(size: 8, design: .monospaced)).foregroundColor(Color(hex: "BF5AF2"))
+                    Text("R").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(AppTheme.effectPurple)
                 }
                 .padding(.horizontal, 4)
                 .frame(maxHeight: .infinity, alignment: .bottom)

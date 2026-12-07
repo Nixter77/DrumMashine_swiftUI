@@ -122,81 +122,146 @@ nonisolated final class MIDIRouteBox: @unchecked Sendable {
             return hits
         }
     }
+
+    /// Parses one packet buffer and invokes `onHit` with `(hit, chokeGroup)` without heap allocation.
+    func consumePacket(
+        bytes: UnsafeBufferPointer<UInt8>,
+        onHit: (MIDIHit, Int) -> Void
+    ) {
+        state.withLock { route in
+            MIDIPacketParser.parse(bytes: bytes) { event in
+                if case .controlChange(_, 4, let value) = event {
+                    route.cc4 = value
+                    return
+                }
+                if let hit = MIDIResolver.hit(
+                    event: event,
+                    cc4: route.cc4,
+                    map: route.map,
+                    sensitivity: route.sensitivity
+                ) {
+                    let choke = route.chokes.indices.contains(hit.track) ? route.chokes[hit.track] : -1
+                    onHit(hit, choke)
+                }
+            }
+        }
+    }
 }
 
 /// CoreMIDI input. The callback writes the `.midi` lane only, never `.control`.
 /// A sandbox without a device, or a failed client, leaves `lastError` and does not add entitlements.
 nonisolated final class MIDIInput: @unchecked Sendable {
+    private struct LifecycleState: Sendable {
+        var client = MIDIClientRef()
+        var port = MIDIPortRef()
+        var started = false
+        var lastError: String?
+    }
+
     let activity = MIDIActivity()
     let route = MIDIRouteBox()
-    private(set) var lastError: String?
-    private var client = MIDIClientRef()
-    private var port = MIDIPortRef()
+    private let lifecycle = Mutex(LifecycleState())
     private let engineBox = Mutex<VoiceEngine?>(nil)
-    private var started = false
-    var onRecord: (@Sendable (MIDIHit) -> Void)?
+    private let recordHandler = Mutex<(@Sendable (MIDIHit) -> Void)?>(nil)
+
+    var lastError: String? {
+        lifecycle.withLock { $0.lastError }
+    }
+
+    var onRecord: (@Sendable (MIDIHit) -> Void)? {
+        get { recordHandler.withLock { $0 } }
+        set { recordHandler.withLock { $0 = newValue } }
+    }
+
+    deinit {
+        let (port, client) = lifecycle.withLock { state -> (MIDIPortRef, MIDIClientRef) in
+            let p = state.port
+            let c = state.client
+            state.port = 0
+            state.client = 0
+            return (p, c)
+        }
+        if port != 0 { MIDIPortDispose(port) }
+        if client != 0 { MIDIClientDispose(client) }
+    }
 
     func attach(_ engine: VoiceEngine) {
         engineBox.withLock { $0 = engine }
     }
 
     func start() {
-        guard !started else { return }
-        started = true
-        let status = MIDIClientCreateWithBlock("DrumMashine" as CFString, &client) { [weak self] notification in
+        let shouldStart = lifecycle.withLock { state -> Bool in
+            if state.started { return false }
+            state.started = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        var newClient = MIDIClientRef()
+        let status = MIDIClientCreateWithBlock("DrumMashine" as CFString, &newClient) { [weak self] _ in
             self?.connectSources()
-            _ = notification
         }
         guard status == noErr else {
-            lastError = "MIDIClientCreateWithBlock \(status)"
+            lifecycle.withLock { $0.lastError = "MIDIClientCreateWithBlock \(status)" }
             return
         }
-        let portStatus = MIDIInputPortCreateWithBlock(client, "In" as CFString, &port) { [weak self] packetList, _ in
+        var newPort = MIDIPortRef()
+        let portStatus = MIDIInputPortCreateWithBlock(newClient, "In" as CFString, &newPort) { [weak self] packetList, _ in
             self?.receive(packetList)
         }
         guard portStatus == noErr else {
-            lastError = "MIDIInputPortCreateWithBlock \(portStatus)"
+            MIDIClientDispose(newClient)
+            lifecycle.withLock { $0.lastError = "MIDIInputPortCreateWithBlock \(portStatus)" }
             return
+        }
+        lifecycle.withLock {
+            $0.client = newClient
+            $0.port = newPort
         }
         connectSources()
     }
 
     private func connectSources() {
+        let currentPort = lifecycle.withLock { $0.port }
+        guard currentPort != 0 else { return }
         let count = MIDIGetNumberOfSources()
         for index in 0..<count {
             let source = MIDIGetSource(index)
-            MIDIPortConnectSource(port, source, nil)
+            MIDIPortConnectSource(currentPort, source, nil)
         }
     }
 
-    private func receive(_ packetList: UnsafePointer<MIDIPacketList>) {
-        var hits: [MIDIHit] = []
-        var packet = packetList.pointee.packet
-        for _ in 0..<packetList.pointee.numPackets {
-            let count = Int(packet.length)
-            let bytes = withUnsafePointer(to: packet.data) { pointer -> [UInt8] in
-                pointer.withMemoryRebound(to: UInt8.self, capacity: max(count, 1)) { rebound in
-                    Array(UnsafeBufferPointer(start: rebound, count: count))
-                }
-            }
-            hits.append(contentsOf: route.consume(events: MIDIPacketParser.events(bytes: bytes)))
-            packet = MIDIPacketNext(&packet).pointee
-        }
+    /// Traverses `MIDIPacketList` in place via `unsafeSequence()` — never copies `MIDIPacket` onto the stack.
+    func receive(_ packetList: UnsafePointer<MIDIPacketList>) {
         let engine = engineBox.withLock { $0 }
-        guard !hits.isEmpty, let engine else { return }
-        if activity.mark() {
-            Task { @MainActor in MIDIHub.lamp.wake() }
+        let record = recordHandler.withLock { $0 }
+        guard let dataOffset = MemoryLayout<MIDIPacket>.offset(of: \.data) else { return }
+        var sawHit = false
+        for packetPtr in packetList.unsafeSequence() {
+            let count = Int(packetPtr.pointee.length)
+            guard count > 0, count <= 65_536 else { continue }
+            let dataPtr = UnsafeRawPointer(packetPtr)
+                .advanced(by: dataOffset)
+                .assumingMemoryBound(to: UInt8.self)
+            let buffer = UnsafeBufferPointer(start: dataPtr, count: count)
+            route.consumePacket(bytes: buffer) { hit, choke in
+                sawHit = true
+                if let engine {
+                    engine.trigger(
+                        track: hit.track,
+                        velocity: hit.velocity,
+                        chokeGroup: choke,
+                        atSample: 0,
+                        generation: nil,
+                        lane: .midi,
+                        articulation: hit.articulation
+                    )
+                }
+                record?(hit)
+            }
         }
-        for hit in hits {
-            engine.trigger(
-                track: hit.track,
-                velocity: hit.velocity,
-                chokeGroup: route.choke(track: hit.track),
-                atSample: 0,
-                generation: nil,
-                lane: .midi
-            )
-            onRecord?(hit)
+        if sawHit, engine != nil, activity.mark() {
+            Task { @MainActor in MIDIHub.lamp.wake() }
         }
     }
 }

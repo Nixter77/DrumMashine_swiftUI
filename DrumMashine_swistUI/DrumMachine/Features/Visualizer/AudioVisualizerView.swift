@@ -2,7 +2,9 @@ import SwiftUI
 
 // MARK: - Audio Visualizer (Real FFT spectrum + waveform from AVAudioEngine)
 struct AudioVisualizerView: View {
+    var showsLayoutForSnapshot: Bool = false
     private let meters = MeterModel.shared
+    private let theme = ThemeStore.shared
     @State private var displayMode: VisualizerMode = .spectrum
 
     enum VisualizerMode: String, CaseIterable {
@@ -14,21 +16,22 @@ struct AudioVisualizerView: View {
         ZStack {
             // Mode switcher (top-right)
             VStack(alignment: .trailing, spacing: 0) {
-                HStack(spacing: 0) {
+                HStack(spacing: 4) {
                     Spacer()
                     ForEach(VisualizerMode.allCases, id: \.self) { mode in
                         Button(action: { withAnimation(.easeInOut(duration: 0.2)) { displayMode = mode } }) {
                             Text(mode.rawValue)
-                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .foregroundColor(displayMode == mode ? AppTheme.accent : AppTheme.textTertiary)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 3)
+                                    RoundedRectangle(cornerRadius: 4)
                                         .fill(displayMode == mode ? AppTheme.accent.opacity(0.15) : Color.clear)
                                 )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(displayMode == mode ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 12)
@@ -37,29 +40,47 @@ struct AudioVisualizerView: View {
                 Spacer()
             }
 
-            // Main visualization. The canvas reads the latest frame on its own clock.
+            // Main visualization. Live uses CoreGraphics NSView to avoid 30 Hz SwiftUI layout passes.
             Group {
-                if displayMode == .spectrum {
-                    SpectrumCanvas()
+                if showsLayoutForSnapshot {
+                    if displayMode == .spectrum {
+                        SpectrumCanvas()
+                    } else {
+                        WaveformCanvas()
+                    }
                 } else {
-                    WaveformCanvas()
+                    if displayMode == .spectrum {
+                        LiveSpectrumView(themeStyle: theme.style)
+                    } else {
+                        LiveWaveformView(themeStyle: theme.style)
+                    }
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 20)
+            .padding(.top, 22)
             .padding(.bottom, 24)
 
             VStack {
                 Spacer()
-                VUMetersCanvas()
-                    .frame(height: 8)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
+                Group {
+                    if showsLayoutForSnapshot {
+                        VUMetersCanvas()
+                    } else {
+                        LiveVUMetersView(themeStyle: theme.style)
+                    }
+                }
+                .frame(height: 8)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
         }
         .glassPanel()
-        .onAppear { meters.start() }
-        .onDisappear { meters.stop() }
+        .onAppear {
+            if !showsLayoutForSnapshot { meters.start() }
+        }
+        .onDisappear {
+            if !showsLayoutForSnapshot { meters.stop() }
+        }
     }
 }
 
